@@ -55,11 +55,11 @@
 
 ## 分发与系统边界
 
-ARM64 app、DMG 和 ZIP 在本机生成，采用 ad-hoc 签名。本次 GitHub Actions 配置保留了 PR、候选和带签名公证的发布流程；远端工作流运行、Developer ID 签名、Apple 公证和另一台干净 Mac 的 Gatekeeper 验收属于独立步骤。可在 GitHub 对该提交运行 Candidate 验证远端构建；生产环境取得签名与公证凭据后可按构建说明运行 Publish。
+ARM64 app、DMG 和 ZIP 在本机生成，采用 ad-hoc 签名。首轮本机交付时，GitHub Actions 配置保留了 PR、候选和带签名公证的发布流程；远端工作流运行、Developer ID 签名、Apple 公证和另一台干净 Mac 的 Gatekeeper 验收属于独立步骤。可在 GitHub 对该提交运行 Candidate 验证远端构建；生产环境取得签名与公证凭据后可按构建说明运行 Publish。
 
 已在安装目录使用独立 bundle 身份，从实际设置开关完成 macOS 登录项「未启用 → 已启用 → 未启用」，验证后清理临时 app 和对应状态。整机重登及重启后的图形会话启动需要单独的 macOS 登录会话复验。这里没有注销当前用户。
 
-## 最终安装包
+## 首轮本机安装包
 
 从干净源码提交 `f28fc90fc3b3bb663e91c3f0f8645f087f164005` 构建 2.0.0（build 5）。本机安装包位于 `build/2.0.0/`。已验证 app 和 helper 均为 ARM64，严格签名校验通过。DMG 校验后只读挂载，核对镜像内的 app、helper、Info.plist 与交付目录一致，再通过 LaunchServices 启动交付的 app，确认它在独立根创建了固定环境。
 
@@ -67,3 +67,11 @@ ARM64 app、DMG 和 ZIP 在本机生成，采用 ad-hoc 签名。本次 GitHub A
 
 - `DSHManager-2.0.0-arm64.dmg` 的 SHA-256 为 `f12377ba227a5ab1f633755d4ddee39a1e03c83f91ff9cdddfdc38955638e3bb`。
 - `DSHManager-2.0.0-arm64.zip` 的 SHA-256 为 `256b8f2d471f830e7d548ebe94b50b6411ebf983f097e2bd2bf2d58689c6c2b6`。
+
+## 合并前专项验收
+
+本轮在 [PR #1](https://github.com/kiva-9/dsh-manager/pull/1) 上验收。PR 工作流在 Apple Silicon runner 上通过完整 Xcode 执行 `swift test`，组装 ARM64 app，生成 DMG 并执行 `hdiutil verify`。随后核对发行清单中的 SHA-256 和构建来源。每次运行产出的 DMG 位于该次 Actions artifact 的 `build/dist/`。工作流详情和结果见 [PR 检查记录](https://github.com/kiva-9/dsh-manager/pull/1/checks)。
+
+**安装脚本。** 首装、后台更新与手动准备共用显式的 `npm install --ignore-scripts`。该策略跳过包和依赖的安装钩子，覆盖 npm 的隐式原生安装步骤。Manager 仍会执行已校验的官方 CLI 进行运行检查。已安装程序和历史回退沿用已有文件，若未来的包确实依赖被禁用的钩子，需要重新审阅兼容性再调整安装政策。[npm 官方配置说明](https://docs.npmjs.com/cli/v11/using-npm/config/#ignore-scripts)
+
+**备份。** 新备份成功写入后，用钥匙串读回的密钥认证清单和每份文件，再允许清理。保留同一环境最近三份完整有效的备份，以及未完成事务仍引用的备份。损坏、钥匙串不可读或属于其他环境的备份会保留，也不会挤占三个有效恢复点。显式恢复先保护当前数据和所选的旧来源，成功后再清理；清理中断会在后续验证成功的备份操作中重试。

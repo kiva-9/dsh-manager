@@ -256,21 +256,21 @@ public actor DSHRuntime {
             launch = nil
             service = .stopped
             do {
-                try await withWriterLease(fixed) {
+                let checkpoint = try await withWriterLease(fixed) {
+                    let checkpoint = try await self.backups.create(environment: fixed, version: current, deferPruning: true)
                     if let current {
-                        let protection = try await self.backups.create(environment: fixed, version: current)
                         let pending = VersionSwitch(previousID: current.id, targetID: current.id,
-                                                    backupID: protection.id, restartOnRecovery: wasRunning)
+                                                    backupID: checkpoint.id, restartOnRecovery: wasRunning)
                         try await self.versions.recordSwitch(pending)
-                    } else {
-                        _ = try await self.backups.create(environment: fixed, version: nil)
                     }
                     try await self.backups.restore(id, into: fixed)
+                    return checkpoint
                 }
                 if let current {
                     if wasRunning { try await startVerified(current, environment: fixed) }
                     try await versions.confirmSelection()
                 }
+                await backups.prune(after: checkpoint.id, environment: fixed)
                 await log(.notice, "DSH data restored to the fixed environment.", source: .backup)
             } catch {
                 try await recoverAfterFailure(error, previous: current, wasRunning: wasRunning, environment: fixed)

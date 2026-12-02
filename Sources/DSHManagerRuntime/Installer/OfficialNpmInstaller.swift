@@ -48,9 +48,7 @@ struct OfficialNpmInstaller: Sendable {
         defer { try? FileManager.default.removeItem(at: stage.url) }
         let npmCLI = runtime.directory.url.appendingPathComponent("lib/node_modules/npm/bin/npm-cli.js")
         let command = try workspace.command(node: runtime, npmCLI: npmCLI,
-                                            arguments: ["install", "--save-exact", "--omit=dev", "--include=optional",
-                                                        "--registry", "https://registry.npmjs.org",
-                                                        "\(candidate.packageName)@\(exact)"],
+                                            arguments: Self.npmArguments(for: candidate.version),
                                             workingDirectory: workspace.prefix, timeout: 900)
         let result = try await runner.run(command)
         if !result.succeeded {
@@ -69,6 +67,11 @@ struct OfficialNpmInstaller: Sendable {
         let published = try await versions.publish(installed, from: workspace.prefix)
         await log(.info, "Prepared official DSH \(exact) with Node \(runtime.version).")
         return published
+    }
+
+    static func npmArguments(for version: SemanticVersion) -> [String] {
+        ["install", "--ignore-scripts", "--save-exact", "--omit=dev", "--include=optional",
+         "--registry", "https://registry.npmjs.org", "\(RegistryConfiguration.dshPackageName)@\(version)"]
     }
 
     static func validateInstalled(_ version: InstalledVersion) throws {

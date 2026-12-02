@@ -237,7 +237,9 @@ func runLive(root: TestRoot, openBrowser: Bool) async throws {
         snapshot = try await runtime.snapshot()
         try require(snapshot.current?.id == first.id && (try? Data(contentsOf: instruction)) == initial &&
                     (try? Data(contentsOf: skill)) == skillBody, "independent restore did not recover both homes")
-        print("PASS explicit backup restore recovered prior contents without changing program")
+        try require(snapshot.backups.count == 3 && !snapshot.backups.contains(where: { $0.id == backup.id }),
+                    "restore must finish before its oldest source is retired; three checkpoints should remain")
+        print("PASS explicit recovery from the oldest checkpoint; three backups retained after restore")
         try await runtime.openInBrowser(using: web)
         try await runtime.restart()
         snapshot = try await runtime.snapshot()

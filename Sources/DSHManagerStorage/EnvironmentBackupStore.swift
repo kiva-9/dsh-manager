@@ -9,6 +9,9 @@ public struct EnvironmentBackup: Codable, Sendable, Hashable, Identifiable {
 }
 
 public actor EnvironmentBackupStore {
+    private static let retainedBackups = 3
+    private static let pruningPrefix = ".pruning-"
+
     private struct Manifest: Codable, Equatable {
         let record: EnvironmentBackup
         let environmentID: UUID
@@ -32,7 +35,7 @@ public actor EnvironmentBackupStore {
         guard try archiveExists() else { return [] }
         return try ManagedFiles.children(of: archive)
             .filter { UUID(uuidString: $0) != nil }
-            .map { try record(id: BackupID($0)) }
+            .compactMap { try? record(id: BackupID($0)) }
             .sorted {
                 if $0.createdAt == $1.createdAt { return $0.id.rawValue < $1.id.rawValue }
                 return $0.createdAt > $1.createdAt
@@ -40,7 +43,8 @@ public actor EnvironmentBackupStore {
     }
 
     /// The caller has stopped DSH and holds its data-root lease while files are read.
-    public func create(environment: FixedEnvironment, version: InstalledVersion?) async throws -> EnvironmentBackup {
+    public func create(environment: FixedEnvironment, version: InstalledVersion?,
+                       deferPruning: Bool = false) async throws -> EnvironmentBackup {
         let lock = try archiveLock()
         defer { lock.unlockAndClose() }
         let marker = try environmentMarker(environment)
@@ -61,10 +65,6 @@ public actor EnvironmentBackupStore {
                 let data = try tree.contents(of: entry)
                 let digest = StorageSupport.sha256(data)
                 try encrypt(data, as: fileName(index), in: stage, key: key, id: id)
-                let readback = try decrypt(fileName(index), in: stage, key: key, id: id)
-                guard StorageSupport.sha256(readback) == digest else {
-                    throw failure("verification_failed", "The encrypted backup could not be verified.")
-                }
                 digests.append(digest)
             }
             guard try tree.unchanged() else {
@@ -72,12 +72,19 @@ public actor EnvironmentBackupStore {
             }
             let manifest = Manifest(record: metadata, environmentID: marker.id, tree: tree.entries, fileDigests: digests)
             try encrypt(StorageSupport.jsonEncoder.encode(manifest), as: "manifest.bin", in: stage, key: key, id: id)
-            guard try loadManifest(in: stage, metadata: metadata, key: key) == manifest else {
+            let savedKey = try await readKey(for: id)
+            guard try loadManifest(in: stage, metadata: metadata, key: savedKey) == manifest else {
                 throw failure("verification_failed", "The encrypted backup manifest could not be verified.")
             }
+            try verifyFiles(manifest, key: savedKey, in: stage)
             try AtomicFileWriter.writeJSON(metadata, to: stage.appending("backup.json")!.url)
             try ManagedFiles.publish(stage, to: destination)
-            return try record(id: id)
+            let published = try record(id: id)
+            guard published == metadata else {
+                throw failure("verification_failed", "The published backup metadata changed during verification.")
+            }
+            if !deferPruning { await pruneVerified(after: published, for: marker.id) }
+            return published
         } catch {
             try? FileManager.default.removeItem(at: stage.url)
             // A publish may have succeeded before the parent fsync reported an
@@ -88,12 +95,16 @@ public actor EnvironmentBackupStore {
     }
 
     public func verify(_ id: BackupID) async throws -> EnvironmentBackup {
-        let (backup, manifest, key) = try await open(id)
-        let directory = try directory(id)
-        for index in manifest.fileDigests.indices {
-            _ = try verifiedFile(index, manifest: manifest, key: key, in: directory)
-        }
-        return backup
+        try await verifiedBackup(id).0
+    }
+
+    /// Complete deferred retention after a restore and its restart have succeeded.
+    public func prune(after checkpoint: BackupID, environment: FixedEnvironment) async {
+        guard let lock = try? archiveLock() else { return }
+        defer { lock.unlockAndClose() }
+        guard let marker = try? environmentMarker(environment),
+              let (backup, _) = try? await verifiedBackup(checkpoint, environmentID: marker.id) else { return }
+        await pruneVerified(after: backup, for: marker.id)
     }
 
     /// Replaces both stopped homes in one atomic exchange. The paths and program
@@ -130,15 +141,27 @@ public actor EnvironmentBackupStore {
 
     private func open(_ id: BackupID) async throws -> (EnvironmentBackup, Manifest, Data) {
         let backup = try record(id: id)
-        let key: Data
+        let key = try await readKey(for: id)
+        let manifest = try loadManifest(in: directory(id), metadata: backup, key: key)
+        return (backup, manifest, key)
+    }
+
+    private func verifiedBackup(_ id: BackupID, environmentID: UUID? = nil) async throws -> (EnvironmentBackup, Manifest) {
+        let (backup, manifest, key) = try await open(id)
+        if let environmentID, manifest.environmentID != environmentID {
+            throw failure("environment_mismatch", "The backup belongs to a different DSH data environment.")
+        }
+        try verifyFiles(manifest, key: key, in: directory(id))
+        return (backup, manifest)
+    }
+
+    private func readKey(for id: BackupID) async throws -> Data {
         do {
             guard let stored = try await keychain.read(keychainDescriptor(id)), stored.count == 32 else {
                 throw failure("key_unavailable", "The backup encryption key is missing.")
             }
-            key = stored
+            return stored
         } catch { throw failure("key_unavailable", "The backup encryption key is unavailable.") }
-        let manifest = try loadManifest(in: directory(id), metadata: backup, key: key)
-        return (backup, manifest, key)
     }
 
     private func loadManifest(in directory: AbsolutePath, metadata: EnvironmentBackup, key: Data) throws -> Manifest {
@@ -157,6 +180,82 @@ public actor EnvironmentBackupStore {
             throw failure("verification_failed", "A backed-up file could not be verified.")
         }
         return contents
+    }
+
+    private func verifyFiles(_ manifest: Manifest, key: Data, in directory: AbsolutePath) throws {
+        for index in manifest.fileDigests.indices {
+            _ = try verifiedFile(index, manifest: manifest, key: key, in: directory)
+        }
+    }
+
+    private func pruneVerified(after checkpoint: EnvironmentBackup, for environmentID: UUID) async {
+        // Unknown recovery state and unreadable archives are left for a later
+        // pass. A clean-up failure does not invalidate the new checkpoint.
+        guard let backups = try? list(), backups.contains(checkpoint),
+              let paths = try? ManagedFiles.children(of: archive) else { return }
+        let protected: Set<BackupID>
+        do {
+            let pendingID = try await VersionStore(root: root).pendingSwitch()?.backupID
+            protected = Set([pendingID, checkpoint.id].compactMap { $0 })
+        } catch { return }
+
+        for path in paths where path.hasPrefix(Self.pruningPrefix) {
+            let id = BackupID(String(path.dropFirst(Self.pruningPrefix.count)))
+            guard UUID(uuidString: id.rawValue) != nil, !protected.contains(id) else { continue }
+            try? await finishPruning(id)
+        }
+
+        var verified = 0
+        for backup in backups {
+            if backup.id == checkpoint.id {
+                verified += 1
+                continue
+            }
+            guard let (readback, manifest) = try? await verifiedBackup(backup.id, environmentID: environmentID),
+                  readback == backup else { continue }
+            verified += 1
+            if verified > Self.retainedBackups, !protected.contains(backup.id) {
+                try? await retire(backup.id, fileCount: manifest.fileDigests.count)
+            }
+        }
+    }
+
+    private func retire(_ id: BackupID, fileCount: Int) async throws {
+        let directory = try directory(id)
+        let expected = Set(["backup.json", "manifest.bin"] + (0..<fileCount).map(fileName))
+        guard Set(try ManagedFiles.children(of: directory)) == expected else { return }
+        try ManagedFiles.publish(directory, to: pruningDirectory(id))
+        try await finishPruning(id)
+    }
+
+    private func finishPruning(_ id: BackupID) async throws {
+        let retired = pruningDirectory(id)
+        guard try ManagedFiles.metadata(directory(id)) == nil,
+              try ManagedFiles.directory(retired) else { return }
+        let children = try ManagedFiles.children(of: retired)
+        for name in children {
+            let index = Int(name.dropFirst("file-".count).dropLast(".bin".count))
+            let isPayload = index.map { $0 >= 0 && fileName($0) == name } == true
+            guard name == "backup.json" || name == "manifest.bin" || isPayload,
+                  let path = retired.appending(name),
+                  let info = try ManagedFiles.metadata(path), info.st_mode & S_IFMT == S_IFREG else { return }
+        }
+        for name in children {
+            guard unlink(retired.appending(name)!.rawValue) == 0 else {
+                throw failure("prune_failed", "A retired backup file could not be removed.")
+            }
+        }
+        try StorageSupport.fsyncDirectory(retired.url)
+        // Keep the hidden directory as a retry marker until its key is gone.
+        try await keychain.delete(keychainDescriptor(id))
+        guard rmdir(retired.rawValue) == 0 else {
+            throw failure("prune_failed", "A retired backup directory could not be removed.")
+        }
+        try StorageSupport.fsyncDirectory(archive.url)
+    }
+
+    private func pruningDirectory(_ id: BackupID) -> AbsolutePath {
+        archive.appending(Self.pruningPrefix + id.rawValue)!
     }
 
     private func encrypt(_ data: Data, as name: String, in directory: AbsolutePath, key: Data, id: BackupID) throws {

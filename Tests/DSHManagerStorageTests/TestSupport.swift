@@ -39,9 +39,20 @@ extension Error {
 
 actor FakeKeychain: KeychainStoring {
     private var values: [KeychainDescriptor: Data] = [:]
+    private var unavailableReads = false
+    private var deniedDeletions = Set<KeychainDescriptor>()
+
+    func setReadsUnavailable(_ unavailable: Bool) {
+        unavailableReads = unavailable
+    }
+
+    func setDeletionDenied(_ denied: Bool, for descriptor: KeychainDescriptor) {
+        if denied { deniedDeletions.insert(descriptor) }
+        else { deniedDeletions.remove(descriptor) }
+    }
 
     func read(_ descriptor: KeychainDescriptor) async throws -> Data? {
-        return values[descriptor]
+        unavailableReads ? nil : values[descriptor]
     }
 
     func write(_ data: Data, for descriptor: KeychainDescriptor) async throws {
@@ -49,6 +60,7 @@ actor FakeKeychain: KeychainStoring {
     }
 
     func delete(_ descriptor: KeychainDescriptor) async throws {
+        guard !deniedDeletions.contains(descriptor) else { throw CocoaError(.fileWriteNoPermission) }
         values[descriptor] = nil
     }
 }

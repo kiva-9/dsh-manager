@@ -204,6 +204,119 @@ final class SingleEnvironmentStorageTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(list, [])
         XCTAssertEqual(try String(contentsOf: outside, encoding: .utf8), "other data")
     }
+
+    func testBackupRetentionCountsVerifiedArchivesAndKeepsTheRecoveryCheckpoint() async throws {
+        let temp = try TemporaryRoot()
+        let environment = try await EnvironmentStore(root: temp.root).initialize()
+        _ = try temp.file("environment/dsh-home/session.txt", contents: Data("test session".utf8))
+        let keychain = FakeKeychain()
+        let backups = EnvironmentBackupStore(root: temp.root, keychain: keychain)
+        var originals: [EnvironmentBackup] = []
+        for _ in 0..<4 {
+            originals.append(try await backups.create(environment: environment, version: nil, deferPruning: true))
+        }
+        let checkpoint = originals[0]
+        let versions = VersionStore(root: temp.root)
+        let target = try LegacyFixture(root: temp).stage(patch: 1)
+        _ = try await versions.publish(target.version, from: target.stage)
+        try await versions.recordSwitch(.init(previousID: nil, targetID: target.version.id,
+                                              backupID: checkpoint.id, restartOnRecovery: false))
+
+        let damaged = try await backups.create(environment: environment, version: nil, deferPruning: true)
+        let archive = temp.path("backups", "environment")
+        let ciphertext = archive.appending(damaged.id.rawValue)!.url.appendingPathComponent("file-0.bin")
+        try Data("corrupt authenticated content".utf8).write(to: ciphertext)
+        let malformedID = UUID().uuidString
+        let corruptRecord = try temp.file("backups/environment/\(malformedID)/backup.json", contents: Data("malformed".utf8))
+        let foreignRoot = try TemporaryRoot()
+        let foreignEnvironment = try await EnvironmentStore(root: foreignRoot.root).initialize()
+        let foreign = try await EnvironmentBackupStore(root: foreignRoot.root, keychain: keychain)
+            .create(environment: foreignEnvironment, version: nil)
+        try FileManager.default.copyItem(at: foreignRoot.path("backups", "environment", foreign.id.rawValue).url,
+                                         to: archive.appending(foreign.id.rawValue)!.url)
+
+        let newest = try await backups.create(environment: environment, version: nil)
+        let listed = try await backups.list()
+        XCTAssertEqual(Set(listed.map(\.id)), [checkpoint.id, originals[2].id, originals[3].id, damaged.id, foreign.id, newest.id])
+        for backup in [checkpoint, originals[2], originals[3], newest] {
+            _ = try await backups.verify(backup.id)
+        }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: corruptRecord.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.appending(originals[1].id.rawValue)!.rawValue))
+    }
+
+    func testFailedKeychainReadbackPublishesNothingAndLeavesPriorBackupsAvailable() async throws {
+        let temp = try TemporaryRoot()
+        let environment = try await EnvironmentStore(root: temp.root).initialize()
+        let keychain = FakeKeychain()
+        let backups = EnvironmentBackupStore(root: temp.root, keychain: keychain)
+        var earlier: [EnvironmentBackup] = []
+        for _ in 0..<3 { earlier.append(try await backups.create(environment: environment, version: nil)) }
+        await keychain.setReadsUnavailable(true)
+        do {
+            _ = try await backups.create(environment: environment, version: nil)
+            XCTFail("The stored key must be available before the archive can be published")
+        } catch { XCTAssertEqual(error.dshCode, "backup.key_unavailable") }
+        let afterFailure = try await backups.list()
+        XCTAssertEqual(afterFailure, Array(earlier.reversed()))
+
+        await keychain.setReadsUnavailable(false)
+        let retry = try await backups.create(environment: environment, version: nil)
+        let afterRetry = try await backups.list()
+        XCTAssertEqual(afterRetry, [retry, earlier[2], earlier[1]])
+    }
+
+    func testDeferredPruningKeepsTheRestoreInputUntilRestoreCompletes() async throws {
+        let temp = try TemporaryRoot()
+        let environment = try await EnvironmentStore(root: temp.root).initialize()
+        let data = try temp.file("environment/dsh-home/session.txt", contents: Data("recover this session".utf8))
+        let backups = EnvironmentBackupStore(root: temp.root, keychain: FakeKeychain())
+        let chosen = try await backups.create(environment: environment, version: nil)
+        for message in ["second session", "current session"] {
+            try Data(message.utf8).write(to: data)
+            _ = try await backups.create(environment: environment, version: nil)
+        }
+        let checkpoint = try await backups.create(environment: environment, version: nil, deferPruning: true)
+        let duringRestore = try await backups.list()
+        XCTAssertEqual(duringRestore.count, 4)
+        XCTAssertTrue(duringRestore.contains(chosen))
+        try await backups.restore(chosen.id, into: environment)
+        XCTAssertEqual(try String(contentsOf: data, encoding: .utf8), "recover this session")
+
+        await backups.prune(after: checkpoint.id, environment: environment)
+        let final = try await backups.list()
+        XCTAssertEqual(final.count, 3)
+        XCTAssertTrue(final.contains(checkpoint))
+        XCTAssertFalse(final.contains(chosen))
+    }
+
+    func testRetiredBackupKeyDeletionIsRetriedAfterNextVerifiedBackup() async throws {
+        let temp = try TemporaryRoot()
+        let environment = try await EnvironmentStore(root: temp.root).initialize()
+        let keychain = FakeKeychain()
+        let backups = EnvironmentBackupStore(root: temp.root, keychain: keychain, keychainService: "test backup keys")
+        let oldest = try await backups.create(environment: environment, version: nil)
+        for _ in 0..<2 { _ = try await backups.create(environment: environment, version: nil) }
+
+        let descriptor = KeychainDescriptor(service: "test backup keys", account: "backup.\(oldest.id.rawValue)")
+        await keychain.setDeletionDenied(true, for: descriptor)
+        _ = try await backups.create(environment: environment, version: nil)
+        let archive = temp.path("backups", "environment")
+        let retired = archive.appending(".pruning-" + oldest.id.rawValue)!
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.appending(oldest.id.rawValue)!.rawValue))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: retired.rawValue), [])
+        let keyAfterFailure = try await keychain.read(descriptor)
+        XCTAssertNotNil(keyAfterFailure)
+
+        await keychain.setDeletionDenied(false, for: descriptor)
+        let next = try await backups.create(environment: environment, version: nil)
+        let afterRetry = try await backups.list()
+        let keyAfterRetry = try await keychain.read(descriptor)
+        XCTAssertEqual(afterRetry.count, 3)
+        XCTAssertEqual(afterRetry.first, next)
+        XCTAssertNil(keyAfterRetry)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: retired.rawValue))
+    }
 }
 
 private struct LegacyFixture {

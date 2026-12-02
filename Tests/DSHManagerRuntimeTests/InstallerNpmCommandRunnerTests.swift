@@ -19,12 +19,15 @@ final class NpmCommandRunnerTests: XCTestCase {
         try Data().write(to: npmCLI)
         let workspace = try NpmWorkspace(root: AbsolutePath(validating: root.url.appendingPathComponent("workspace").path)!)
         let injected = "; touch \(root.url.appendingPathComponent("shell-ran").path)"
+        let installArguments = OfficialNpmInstaller.npmArguments(for: try XCTUnwrap(SemanticVersion("1.2.3")))
         let command = try workspace.command(node: node,
                                             npmCLI: npmCLI,
-                                            arguments: ["install", "--package-lock-only", "--ignore-scripts", "@deepseek-ai/dsh@1.2.3", injected],
+                                            arguments: installArguments + [injected],
                                             workingDirectory: workspace.root)
         XCTAssertEqual(command.executableURL, node.directory.url.appendingPathComponent("bin/node"))
-        XCTAssertEqual(command.arguments, [npmCLI.path, "install", "--package-lock-only", "--ignore-scripts", "@deepseek-ai/dsh@1.2.3", injected])
+        XCTAssertEqual(command.arguments, [npmCLI.path, "install", "--ignore-scripts", "--save-exact", "--omit=dev",
+                                           "--include=optional", "--registry", "https://registry.npmjs.org",
+                                           "@deepseek-ai/dsh@1.2.3", injected])
         XCTAssertNil(command.environment["SECRET"])
         XCTAssertEqual(command.environment["NPM_CONFIG_USERCONFIG"], workspace.userConfig.rawValue)
         XCTAssertEqual(command.environment["NPM_CONFIG_CACHE"], workspace.cache.rawValue)
@@ -33,6 +36,7 @@ final class NpmCommandRunnerTests: XCTestCase {
         let result = try await NpmCommandRunner().run(command)
         XCTAssertTrue(result.succeeded, result.stderr)
         XCTAssertTrue(result.stdout.contains("ARG=\(npmCLI.path)"))
+        XCTAssertTrue(result.stdout.contains("ARG=--ignore-scripts\n"))
         XCTAssertTrue(result.stdout.contains("ARG=\(injected)"))
         XCTAssertTrue(result.stdout.contains("HOME=\(workspace.home.rawValue)"))
         XCTAssertTrue(result.stdout.contains("SECRET=unset"))
