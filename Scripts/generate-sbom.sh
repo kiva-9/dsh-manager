@@ -11,7 +11,7 @@ swift package describe --type json > "$DIST/swiftpm-package.json"
 SWIFT_VERSION=$(swift --version 2>&1 | tr '\n' ' ')
 SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)
 
-python3 - "$DIST" "$SWIFT_VERSION" "$SDK_VERSION" "${MARKETING_VERSION:-1.0.0}" <<'PY'
+python3 - "$DIST" "$SWIFT_VERSION" "$SDK_VERSION" "${MARKETING_VERSION:-2.0.0}" <<'PY'
 import json, sys, pathlib, datetime
 root = pathlib.Path(sys.argv[1])
 deps = json.loads((root / "swiftpm-dependencies.json").read_text())

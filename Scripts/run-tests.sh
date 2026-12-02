@@ -28,15 +28,18 @@ log_path="$EVIDENCE/build-and-selftest.log"
 : > "$log_path"
 run_logged "$log_path" swift build -c release --arch arm64 -Xswiftc -warnings-as-errors
 run_logged "$log_path" swift package describe
-run_logged "$log_path" .build/release/dsh-smoke selftest
+run_logged "$log_path" .build/release/dsh-smoke self-update
 run_logged "$log_path" env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 python3 Scripts/test-broker-writer-lock.py .build/release/DSHNodeHelper
 run_logged "$log_path" sh Scripts/render-ui-snapshots.sh
 
 if xcodebuild -version >/dev/null 2>&1; then
     : > "$EVIDENCE/swift-test.log"
     run_logged "$EVIDENCE/swift-test.log" env DSH_NODE_HELPER="$ROOT/.build/release/DSHNodeHelper" swift test
+elif [ "${GITHUB_ACTIONS:-}" = true ]; then
+    echo "CI requires full Xcode to run the Swift test suite." >&2
+    exit 1
 else
-    echo "SKIP: full Xcode/XCTest is not installed; CLT build and dsh-smoke selftest are the local gate." | tee "$EVIDENCE/swift-test.log"
+    echo "SKIP: full Xcode/XCTest is not installed; the release build, broker, self-update and native renders ran locally." | tee "$EVIDENCE/swift-test.log"
 fi
 
-echo "Local test gate PASS"
+echo "Build and local checks passed. See swift-test.log for XCTest status."

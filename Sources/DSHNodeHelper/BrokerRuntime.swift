@@ -5,58 +5,34 @@ import Foundation
 
 struct BrokerConfiguration: Sendable {
     var managerRoot: AbsolutePath
-    var configuredDSHHome: AbsolutePath
-    var configuredAgentsHome: AbsolutePath
     var socketPath: AbsolutePath
     var recordPath: AbsolutePath
     var bootstrapFD: Int32
     var launchID: LaunchID
-    var instanceID: InstanceID
-    var activationID: ActivationID
-    var runtimeGenerationID: RuntimeGenerationID
-    var dataGenerationID: DataGenerationID
+    var versionID: String
     var nodePath: AbsolutePath
     var dshCLIPath: AbsolutePath
     var dshHome: AbsolutePath
     var agentsHome: AbsolutePath
     var profile: String
-    var host: String
     var port: UInt16
-    var noOpen: Bool
-    var trustedHosts: [String]
-    var tokenKeychainRef: String?
 }
 
 enum BrokerCommandLine {
     static func parse(_ arguments: [String]) throws -> BrokerConfiguration {
         var values: [String: String] = [:]
-        var trustedHosts: [String] = []
-        var noOpen = true
         var index = 0
         let valueOptions: Set<String> = [
-            "--manager-root", "--configured-dsh-home", "--configured-agents-home",
-            "--socket", "--record", "--bootstrap-fd", "--launch-id", "--instance-id",
-            "--activation-id", "--runtime-generation-id", "--data-generation-id", "--node",
-            "--dsh-cli", "--dsh-home", "--agents-home", "--profile", "--host", "--port",
-            "--token-keychain-ref", "--trusted-host"
+            "--manager-root", "--socket", "--record", "--bootstrap-fd", "--launch-id",
+            "--version-id", "--node", "--dsh-cli", "--dsh-home", "--agents-home", "--profile", "--port"
         ]
         while index < arguments.count {
             let argument = arguments[index]
-            if argument == "--no-open" {
-                noOpen = true
-                index += 1
-                continue
-            }
-            guard valueOptions.contains(argument), index + 1 < arguments.count else {
+            guard valueOptions.contains(argument), index + 1 < arguments.count, values[argument] == nil else {
                 throw BrokerConfigurationError.invalidArguments
             }
             let value = arguments[index + 1]
-            if argument == "--trusted-host" {
-                trustedHosts.append(value)
-            } else {
-                guard values[argument] == nil else { throw BrokerConfigurationError.invalidArguments }
-                values[argument] = value
-            }
+            values[argument] = value
             index += 2
         }
 
@@ -76,32 +52,24 @@ enum BrokerCommandLine {
         }
         let profile = try id("--profile")
         try InstanceProfilePolicy.validate(profile)
-        let host = try id("--host")
-        guard LaunchArgumentPolicy.isLoopbackLiteral(host) else { throw BrokerConfigurationError.invalidArguments }
-        let typedHosts = try LaunchArgumentPolicy.parse(trustedHosts.flatMap { ["--trusted-host", $0] })
-        _ = try LaunchArgumentPolicy.validate(typedHosts)
+        let launchID = try id("--launch-id")
+        let versionID = try id("--version-id")
+        guard UUID(uuidString: launchID) != nil, SemanticVersion(versionID) != nil else {
+            throw BrokerConfigurationError.invalidArguments
+        }
 
         return BrokerConfiguration(managerRoot: try path("--manager-root"),
-                                   configuredDSHHome: try path("--configured-dsh-home"),
-                                   configuredAgentsHome: try path("--configured-agents-home"),
                                    socketPath: try path("--socket"),
                                    recordPath: try path("--record"),
                                    bootstrapFD: fd,
-                                   launchID: LaunchID(rawValue: try id("--launch-id")),
-                                   instanceID: InstanceID(rawValue: try id("--instance-id")),
-                                   activationID: ActivationID(rawValue: try id("--activation-id")),
-                                   runtimeGenerationID: RuntimeGenerationID(rawValue: try id("--runtime-generation-id")),
-                                   dataGenerationID: DataGenerationID(rawValue: try id("--data-generation-id")),
+                                   launchID: LaunchID(rawValue: launchID),
+                                   versionID: versionID,
                                    nodePath: try path("--node"),
                                    dshCLIPath: try path("--dsh-cli"),
                                    dshHome: try path("--dsh-home"),
                                    agentsHome: try path("--agents-home"),
                                    profile: profile,
-                                   host: host,
-                                   port: port,
-                                   noOpen: noOpen,
-                                   trustedHosts: trustedHosts,
-                                   tokenKeychainRef: values["--token-keychain-ref"])
+                                   port: port)
     }
 }
 
@@ -138,8 +106,7 @@ actor BrokerRuntime {
         guard token.count == 32 else { throw BrokerConfigurationError.bootstrapCredentialInvalid }
         do {
             writerLease = try await SharedRootLockRegistry(managerRoot: configuration.managerRoot).acquire(
-                roots: [configuration.configuredDSHHome, configuration.configuredAgentsHome,
-                        configuration.dshHome, configuration.agentsHome],
+                roots: [configuration.dshHome, configuration.agentsHome],
                 profileName: configuration.profile)
         } catch let error as LockError where error.code == "lock.contention" {
             throw BrokerConfigurationError.writerLeaseContended
@@ -151,15 +118,13 @@ actor BrokerRuntime {
         self.logChannel = logChannel
         self.stopController = StopController()
 
-        var arguments = [configuration.dshCLIPath.rawValue,
+        let arguments = [configuration.dshCLIPath.rawValue,
                          "--profile", configuration.profile,
-                         "--host", configuration.host,
-                         "--port", String(configuration.port)]
-        if configuration.noOpen { arguments.append("--no-open") }
-        for host in configuration.trustedHosts { arguments.append("--trusted-host=\(host)") }
+                         "--host", "127.0.0.1",
+                         "--port", String(configuration.port), "--no-open"]
 
         var environment = ChildEnvironment.sanitized(ProcessInfo.processInfo.environment)
-        environment["HOME"] = configuration.dshHome.url.deletingLastPathComponent().path
+        environment["HOME"] = configuration.dshHome.rawValue
         environment["PATH"] = configuration.nodePath.url.deletingLastPathComponent().path + ":/usr/bin:/bin"
         environment["DSH_HOME"] = configuration.dshHome.rawValue
         environment["DSH_AGENTS_HOME"] = configuration.agentsHome.rawValue
@@ -174,11 +139,8 @@ actor BrokerRuntime {
         self.childPID = child.pid
         let now = Date()
         let record = LaunchRecord(protocolVersion: BrokerProtocol.version,
-                                  instanceID: configuration.instanceID,
                                   launchID: configuration.launchID,
-                                  activationID: configuration.activationID,
-                                  runtimeGenerationID: configuration.runtimeGenerationID,
-                                  dataGenerationID: configuration.dataGenerationID,
+                                  versionID: configuration.versionID,
                                   bootID: bootID,
                                   supervisor: ProcessIdentity.capture(pid: getpid()),
                                   child: identity,
@@ -186,7 +148,6 @@ actor BrokerRuntime {
                                   profile: configuration.profile,
                                   requestedPort: configuration.port,
                                   controlSocketPath: configuration.socketPath,
-                                  tokenKeychainRef: configuration.tokenKeychainRef,
                                   createdAt: now,
                                   lastValidatedAt: now,
                                   detachedAt: nil,

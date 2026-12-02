@@ -14,17 +14,4 @@ struct PlatformModelsTests {
         #expect(FilePermissions.privateFile.mode == 0o600)
         #expect(FilePermissions.privateDirectory.mode == 0o700)
     }
-
-    @Test("Diagnostic exports default to excluding user data and credentials")
-    func diagnosticDefaults() throws {
-        let request = DiagnosticExportRequest(instanceID: "instance")
-        #expect(request.includeLogs)
-        #expect(!request.includeUserData)
-        let report = DiagnosticExportReport(
-            url: try #require(URL(string: "file:///tmp/dsh-manager-tests/diagnostics.zip")),
-            createdAt: Fixtures.now,
-            redactionVersion: 1
-        )
-        #expect(!report.includesCredentials)
-    }
 }

@@ -8,13 +8,21 @@ public actor AtomicFileWriter: AtomicFileWriting {
     public func writeAtomically<T: Encodable & Sendable>(_ value: T,
                                                          to url: URL,
                                                          permissions: FilePermissions) async throws {
-        let data = try StorageSupport.jsonEncoder.encode(value)
-        try await writeAtomically(data, to: url, permissions: permissions)
+        try Self.writeJSONData(StorageSupport.jsonEncoder.encode(value), to: url, permissions: permissions)
     }
 
     public func writeAtomically(_ data: Data,
                                 to url: URL,
                                 permissions: FilePermissions) async throws {
+        try Self.writeJSONData(data, to: url, permissions: permissions)
+    }
+
+    static func writeJSON<T: Encodable>(_ value: T, to url: URL) throws {
+        try writeJSONData(StorageSupport.jsonEncoder.encode(value), to: url, permissions: .privateFile)
+    }
+
+    // Keep the write synchronous for stores that hold a lock across read/modify/write.
+    private static func writeJSONData(_ data: Data, to url: URL, permissions: FilePermissions) throws {
         try validateJSON(data)
         let destination = try destinationURL(for: url)
         let parent = destination.deletingLastPathComponent()
@@ -67,7 +75,7 @@ public actor AtomicFileWriter: AtomicFileWriting {
                                      at url: URL,
                                      maximumParentTraversals: Int = 0) async throws {
         try validateSymlinkTarget(target, maximumParentTraversals: maximumParentTraversals)
-        let destination = try destinationURL(for: url, allowSymlink: true)
+        let destination = try Self.destinationURL(for: url, allowSymlink: true)
         let parent = destination.deletingLastPathComponent()
         let temporary = parent.appendingPathComponent(".\(destination.lastPathComponent).\(UUID().uuidString).link")
         guard symlink(target, temporary.path) == 0 else {
@@ -110,7 +118,7 @@ public actor AtomicFileWriter: AtomicFileWriting {
         }
     }
 
-    private func destinationURL(for url: URL, allowSymlink: Bool = false) throws -> URL {
+    private static func destinationURL(for url: URL, allowSymlink: Bool = false) throws -> URL {
         let parentPath = url.deletingLastPathComponent()
         guard let parent = AbsolutePath(parentPath.path) else {
             throw StorageSupport.storageError("storage.parent_invalid", "The atomic write parent directory is invalid.",
@@ -127,7 +135,7 @@ public actor AtomicFileWriter: AtomicFileWriting {
         return destination
     }
 
-    private func validateJSON(_ data: Data) throws {
+    private static func validateJSON(_ data: Data) throws {
         guard !data.isEmpty, (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) != nil else {
             throw StorageSupport.storageError("storage.invalid_json", "The state payload is not valid JSON.",
                                                operation: "file.atomicWrite")

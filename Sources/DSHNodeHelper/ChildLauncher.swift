@@ -149,17 +149,35 @@ enum ChildLauncher {
     private static func startReader(fd: Int32, source: LogSource, channel: LogChannel) {
         Task {
             defer { _ = close(fd) }
-            while let text = await withBlockingIO({ readLogChunk(fd) }) {
-                await channel.append(text: text, source: source)
+            var pending = Data()
+            var oversized = false
+            while let chunk = await withBlockingIO({ readLogChunk(fd) }) {
+                let lines = chunk.split(separator: 0x0A, omittingEmptySubsequences: false)
+                for (index, line) in lines.enumerated() {
+                    if pending.count + line.count > 8 * 1024 {
+                        oversized = true
+                        pending.removeAll(keepingCapacity: true)
+                    }
+                    if !oversized { pending.append(contentsOf: line) }
+                    guard index < lines.count - 1 else { continue }
+                    let text = oversized ? "[DSH log line exceeds 8 KiB]" : String(decoding: pending, as: UTF8.self)
+                    await channel.append(text: text + "\n", source: source)
+                    pending.removeAll(keepingCapacity: true)
+                    oversized = false
+                }
+            }
+            if !pending.isEmpty || oversized {
+                let text = oversized ? "[DSH log line exceeds 8 KiB]" : String(decoding: pending, as: UTF8.self)
+                await channel.append(text: text + "\n", source: source)
             }
         }
     }
 
-    private static func readLogChunk(_ fd: Int32) -> String? {
+    private static func readLogChunk(_ fd: Int32) -> Data? {
         var buffer = [UInt8](repeating: 0, count: 4096)
         while true {
             let count = read(fd, &buffer, buffer.count)
-            if count > 0 { return String(decoding: buffer.prefix(count), as: UTF8.self) }
+            if count > 0 { return Data(buffer.prefix(count)) }
             if count < 0 && errno == EINTR { continue }
             return nil
         }

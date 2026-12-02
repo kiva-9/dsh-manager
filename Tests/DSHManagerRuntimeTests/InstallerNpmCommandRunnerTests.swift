@@ -5,8 +5,8 @@ import XCTest
 
 final class NpmCommandRunnerTests: XCTestCase {
     func testCommandUsesArrayArgvAndIsolatedEnvironment() async throws {
-        let root = try InstallerTemporaryRoot()
-        let node = try InstallerFixtures.node(in: root, script: """
+        let root = try RegistryTemporaryRoot()
+        let node = try fixtureNode(in: root, script: """
         #!/bin/sh
         printf 'ARG=%s\n' "$@"
         printf 'HOME=%s\n' "$HOME"
@@ -40,8 +40,8 @@ final class NpmCommandRunnerTests: XCTestCase {
     }
 
     func testNonzeroExitThrowsStableInstallError() async throws {
-        let root = try InstallerTemporaryRoot()
-        let node = try InstallerFixtures.node(in: root, script: "#!/bin/sh\nexit 7\n")
+        let root = try RegistryTemporaryRoot()
+        let node = try fixtureNode(in: root, script: "#!/bin/sh\nexit 7\n")
         let npmCLI = root.url.appendingPathComponent("npm-cli.js")
         try Data().write(to: npmCLI)
         let workspace = try NpmWorkspace(root: AbsolutePath(validating: root.url.appendingPathComponent("workspace").path)!)
@@ -50,7 +50,20 @@ final class NpmCommandRunnerTests: XCTestCase {
             _ = try await NpmCommandRunner().runChecked(command)
             XCTFail("Nonzero npm exit must fail")
         } catch {
-            XCTAssertEqual(installerCode(error), "install.command_failed")
+            XCTAssertEqual((error as? InstallError)?.code, "install.command_failed")
         }
+    }
+
+    private func fixtureNode(in root: RegistryTemporaryRoot, script: String) throws -> NodeRuntimeIdentity {
+        let directory = root.path.appending("node")!
+        let bin = directory.url.appendingPathComponent("bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let executable = bin.appendingPathComponent("node")
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        return NodeRuntimeIdentity(id: NodeRuntimeID("node-fixture"), version: SemanticVersion("24.0.0")!, abi: "137",
+                                   os: "macos", arch: "arm64", downloadURL: URL(string: "https://nodejs.org/fixture")!,
+                                   sha256: String(repeating: "a", count: 64), signatureStatus: .adHocSigned,
+                                   directory: directory)
     }
 }

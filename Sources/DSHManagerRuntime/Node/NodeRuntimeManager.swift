@@ -38,7 +38,7 @@ public struct NodePruneReport: Sendable, Hashable {
     public let reclaimedBytes: Int64
 }
 
-public actor NodeRuntimeManager: NodeRuntimeManaging {
+public actor NodeRuntimeManager {
     private let runtimesDirectory: AbsolutePath
     private let downloadsDirectory: AbsolutePath
     private let indexClient: any NodeReleaseIndexing
@@ -119,7 +119,8 @@ public actor NodeRuntimeManager: NodeRuntimeManaging {
             let manifestURL = directory.appendingPathComponent("runtime.json")
             guard FileManager.default.fileExists(atPath: manifestURL.path) else { continue }
             let identity = try JSONDecoder().decode(NodeRuntimeIdentity.self, from: Data(contentsOf: manifestURL))
-            guard identity.directory == AbsolutePath(validating: directory.path),
+            guard let managedPath = runtimesDirectory.appending(directory.lastPathComponent),
+                  identity.directory.url.resolvingSymlinksInPath() == managedPath.url.resolvingSymlinksInPath(),
                   identity.id == runtimeID(version: identity.version, abi: identity.abi, sha256: identity.sha256, platform: configuration.platform),
                   identity.os == configuration.platform.identityOS,
                   identity.arch == configuration.platform.architecture,
@@ -130,7 +131,15 @@ public actor NodeRuntimeManager: NodeRuntimeManaging {
             guard FileManager.default.fileExists(atPath: nodeURL.path) else {
                 throw NodeSupport.error("node.runtime_incomplete", "An installed Node runtime is missing bin/node.")
             }
-            runtimes.append(identity)
+            if identity.directory == managedPath {
+                runtimes.append(identity)
+            } else {
+                // Older receipts could encode the same macOS volume via a filesystem alias.
+                runtimes.append(NodeRuntimeIdentity(id: identity.id, version: identity.version, abi: identity.abi,
+                                                    os: identity.os, arch: identity.arch, downloadURL: identity.downloadURL,
+                                                    sha256: identity.sha256, signatureStatus: identity.signatureStatus,
+                                                    directory: managedPath))
+            }
         }
         return runtimes.sorted { $0.version > $1.version }
     }
@@ -148,11 +157,6 @@ public actor NodeRuntimeManager: NodeRuntimeManaging {
         guard FileManager.default.fileExists(atPath: nodeURL.path) else {
             throw NodeSupport.error("node.runtime_missing", "The Node runtime directory is missing bin/node.")
         }
-    }
-
-    public func prune(protectedRuntimeIDs: Set<NodeRuntimeID>) async throws -> PruneReport {
-        let report = try await pruneRuntimes(protectedRuntimeIDs: protectedRuntimeIDs)
-        return PruneReport(reclaimedBytes: report.reclaimedBytes)
     }
 
     public func pruneRuntimes(protectedRuntimeIDs: Set<NodeRuntimeID>) async throws -> NodePruneReport {
@@ -287,7 +291,8 @@ struct LiveNodeArchiveDownloader: NodeArchiveDownloading {
         self.configuration = configuration
         let registryConfiguration = RegistryConfiguration(packumentURL: NodeReleaseIndexConfiguration.officialIndexURL,
                                                           allowedOrigins: configuration.allowedDownloadOrigins,
-                                                          allowInsecureLoopback: configuration.allowInsecureLoopback)
+                                                          allowInsecureLoopback: configuration.allowInsecureLoopback,
+                                                          requestTimeout: 60)
         session = RegistrySupport.makeSession(configuration: registryConfiguration)
     }
 
@@ -302,7 +307,7 @@ struct LiveNodeArchiveDownloader: NodeArchiveDownloading {
         try FileManager.default.createDirectory(at: directory.url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let destination = directory.url.appendingPathComponent("node-archive")
         var lastError: Error = NodeSupport.error("node.download_failed", "The Node archive download failed.", retryable: true)
-        for attempt in 0..<3 {
+        for attempt in 0..<2 {
             let request = URLRequest(url: release.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData)
             do {
                 let (data, response) = try await session.data(for: request)
@@ -324,8 +329,8 @@ struct LiveNodeArchiveDownloader: NodeArchiveDownloading {
             } catch {
                 lastError = error
                 let retryable = RegistrySupport.isRetryable(error)
-                if attempt < 2, retryable {
-                    try await Task.sleep(nanoseconds: 50_000_000 * UInt64(attempt + 1))
+                if attempt == 0, retryable {
+                    try await Task.sleep(for: .milliseconds(500))
                     continue
                 }
                 throw error

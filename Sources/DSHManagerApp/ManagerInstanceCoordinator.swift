@@ -10,11 +10,11 @@ public enum ManagerAcquisition: Sendable, Equatable {
 
 @MainActor
 public final class ManagerInstanceCoordinator {
-    public static let activationNotification = Notification.Name("DSH Manager.activate-existing-window")
+    public static let activationNotification = Notification.Name("DSH Manager.reveal")
     private let acquire: @Sendable (AbsolutePath) async throws -> ManagerLease?
     private let activateExisting: @MainActor () -> Void
     private let postActivation: @MainActor (String) -> Void
-    private var lease: ManagerLease?
+    public private(set) var lease: ManagerLease?
 
     public init(acquire: @escaping @Sendable (AbsolutePath) async throws -> ManagerLease?,
                 activateExisting: @escaping @MainActor () -> Void = ManagerInstanceCoordinator.activateWindows,
@@ -57,35 +57,5 @@ public final class ManagerInstanceCoordinator {
             window.makeKeyAndOrderFront(nil)
         }
         NSApp.activate(ignoringOtherApps: true)
-    }
-}
-
-public enum QuitChoice: Sendable, Equatable {
-    case cancel
-    case keepRunning
-    case stopInstances
-}
-
-public enum QuitPlan: Sendable, Equatable {
-    case terminate
-    case stopThenTerminate(instanceIDs: [InstanceID])
-    case detachThenTerminate(instanceIDs: [InstanceID])
-    case cancelled
-}
-
-public struct QuitPolicy: Sendable {
-    public var runningInstanceIDs: @Sendable () async throws -> [InstanceID]
-    public init(runningInstanceIDs: @escaping @Sendable () async throws -> [InstanceID]) {
-        self.runningInstanceIDs = runningInstanceIDs
-    }
-
-    public func plan(choice: QuitChoice, observedInstanceIDs: [InstanceID]? = nil) async throws -> QuitPlan {
-        let running = if let observedInstanceIDs { observedInstanceIDs } else { try await runningInstanceIDs() }
-        guard !running.isEmpty else { return choice == .cancel ? .cancelled : .terminate }
-        switch choice {
-        case .cancel: return .cancelled
-        case .keepRunning: return .detachThenTerminate(instanceIDs: running)
-        case .stopInstances: return .stopThenTerminate(instanceIDs: running)
-        }
     }
 }

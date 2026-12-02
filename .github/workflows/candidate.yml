@@ -7,7 +7,7 @@ on:
     inputs:
       version:
         description: Manager marketing version
-        default: "1.0.0"
+        default: "2.0.0"
         required: true
 
 env:
@@ -25,7 +25,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 60
     env:
-      MARKETING_VERSION: ${{ inputs.version || '1.0.0' }}
+      MARKETING_VERSION: ${{ inputs.version || '2.0.0' }}
       BUILD_NUMBER: ${{ github.run_number }}
       GIT_COMMIT: ${{ github.sha }}
       SOURCE_DIRTY: false

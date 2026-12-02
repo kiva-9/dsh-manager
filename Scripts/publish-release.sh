@@ -11,7 +11,7 @@ TAG=${RELEASE_TAG:-}
 cd "$ROOT"
 sh Scripts/verify-candidate.sh "$DIST"
 commit=${GIT_COMMIT:?GIT_COMMIT is required}
-version=${MARKETING_VERSION:-1.0.0}
+version=${MARKETING_VERSION:-2.0.0}
 [ "$TAG" = "v$version" ] || { echo "Release tag does not match the package version." >&2; exit 1; }
 
 # An existing tag takes precedence over gh's --target. Check lightweight

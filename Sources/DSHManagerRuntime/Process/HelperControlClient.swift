@@ -149,7 +149,7 @@ private struct HelperLogFrame: Decodable, Sendable {
 /// Locked FD wrapper. A session executes one control operation at a time;
 /// close() may interrupt a blocking log read from another task.
 private final class LiveHelperControlSession: HelperControlSession, @unchecked Sendable {
-    private static let protocolVersion = 1
+    private static let protocolVersion = 2
     private static let maximumFrameBytes = 64 * 1024
 
     private let fd: Int32

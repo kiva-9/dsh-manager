@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP=${1:-"$ROOT/build/DSHManager.app"}
-VERSION=${MARKETING_VERSION:-1.0.0}
+VERSION=${MARKETING_VERSION:-2.0.0}
 BUILD_NUMBER=${BUILD_NUMBER:-1}
 BUNDLE_ID=${BUNDLE_ID:-com.dshmanager.app}
 SIGNING_IDENTITY=${SIGNING_IDENTITY:-}
@@ -21,7 +21,6 @@ cp "$BIN_DIR/DSHManager" "$APP/Contents/MacOS/DSHManager"
 cp "$BIN_DIR/DSHNodeHelper" "$APP/Contents/Helpers/DSHNodeHelper"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
 cp Resources/PrivacyInfo.xcprivacy "$APP/Contents/Resources/PrivacyInfo.xcprivacy"
-cp Resources/RuntimeManifest.schema.json "$APP/Contents/Resources/RuntimeManifest.schema.json"
 cp build/DSHManager.icns "$APP/Contents/Resources/DSHManager.icns"
 if [ -f CHANGELOG.md ]; then cp CHANGELOG.md "$APP/Contents/Resources/CHANGELOG.md"; fi
 

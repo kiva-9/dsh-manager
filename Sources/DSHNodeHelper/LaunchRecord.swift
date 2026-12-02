@@ -23,11 +23,8 @@ struct StopEvidence: Codable, Sendable, Hashable {
 struct LaunchRecord: Codable, Sendable, Hashable {
     var schemaVersion = 1
     var protocolVersion: Int
-    var instanceID: InstanceID
     var launchID: LaunchID
-    var activationID: ActivationID
-    var runtimeGenerationID: RuntimeGenerationID
-    var dataGenerationID: DataGenerationID
+    var versionID: String
     var bootID: String
     var supervisor: ProcessIdentity?
     var child: ProcessIdentity
@@ -35,7 +32,6 @@ struct LaunchRecord: Codable, Sendable, Hashable {
     var profile: String
     var requestedPort: UInt16?
     var controlSocketPath: AbsolutePath
-    var tokenKeychainRef: String?
     var createdAt: Date
     var lastValidatedAt: Date
     var detachedAt: Date?
@@ -44,18 +40,6 @@ struct LaunchRecord: Codable, Sendable, Hashable {
     var stop: StopEvidence?
     var exit: ProcessExit?
 
-    var processHandle: ProcessHandle {
-        ProcessHandle(instanceID: instanceID,
-                      launchID: launchID,
-                      activationID: activationID,
-                      runtimeGenerationID: runtimeGenerationID,
-                      dataGenerationID: dataGenerationID,
-                      pid: child.pid,
-                      processGroupID: child.pgid,
-                      processStartTime: child.startTime,
-                      executableIdentity: child.executableIdentity,
-                      startedAt: createdAt)
-    }
 }
 
 actor LaunchRecordStore {

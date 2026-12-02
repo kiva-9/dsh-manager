@@ -1,445 +1,287 @@
+import AppKit
+import Darwin
 import DSHManagerCore
+import DSHManagerPlatform
 import DSHManagerRuntime
 import DSHManagerStorage
 import Foundation
 
-enum LiveCommand {
-    static func run(options: CLIOptions, writer: JSONLWriter) async throws -> Int32 {
-        let root = try TemporaryRoot(explicitPath: options.value("root"), keepRoot: options.flag("keep-root"))
-        var mayCleanRoot = true
-        defer { if mayCleanRoot { root.cleanup() } }
-        let managerRoot = root.path.appending("manager")!
-        for path in [managerRoot, managerRoot.appending("locks")!, managerRoot.appending("runtimes")!, managerRoot.appending("downloads")!] {
-            try makePrivateDirectory(path)
-        }
-        let helperPath = options.value("helper")
-            ?? ProcessInfo.processInfo.environment["DSHMANAGER_HELPER_PATH"]
-            ?? "\(FileManager.default.currentDirectoryPath)/.build/release/DSHNodeHelper"
-        guard let helper = AbsolutePath(validating: helperPath) else {
-            throw SmokeError("live.helper_invalid", "The helper path must be absolute.", exitCode: 2)
-        }
+private func require(_ condition: Bool, _ message: String) throws {
+    guard condition else { throw SmokeError("live", message) }
+}
 
-        let instances = InstanceStore(root: managerRoot)
-        let generations = GenerationStore(root: managerRoot, instanceStore: instances)
-        let cloner = DataGenerationCloner(root: managerRoot, generationStore: generations)
-        let keychain = MemoryKeychain()
-        let backups = BackupManager(root: managerRoot,
-                                    instanceStore: instances,
-                                    generationStore: generations,
-                                    cloner: cloner,
-                                    keychain: keychain)
-        let registry = DSHManagerRuntime.RegistryClient(configuration: .official)
-        let node = NodeRuntimeManager(runtimesDirectory: managerRoot.appending("runtimes")!.appending("node")!,
-                                      downloadsDirectory: managerRoot.appending("downloads")!,
-                                      indexClient: NodeReleaseIndexClient())
-        let events = EventBus<DSHManagerRuntime.ProcessEvent>()
-        func makeSupervisor(inspector: any ProcessIdentityInspecting = LiveProcessIdentityInspector()) -> DSHManagerRuntime.ProcessSupervisor {
-            DSHManagerRuntime.ProcessSupervisor(root: managerRoot, helperExecutable: helper, generations: generations,
-                                                 keychain: keychain, identityInspector: inspector, events: events)
-        }
-        let initialSupervisor = makeSupervisor()
-        let supervisor = makeSupervisor()
-        let evidence = CurrentLaunchStartupEvidence(readyEvidence: supervisor)
-        let checkedEvidence = LiveFaultEvidence(base: evidence)
-        let health = HealthProbe(readyEvidence: supervisor,
-                                 configuration: HealthProbeConfiguration(enableAPIEnhancement: false))
+private func reuseOfficialDownloads(in root: TestRoot) throws {
+    guard let cacheRoot = ProcessInfo.processInfo.environment["DSH_SMOKE_PUBLIC_CACHE_ROOT"] else { return }
+    let source = URL(fileURLWithPath: cacheRoot).resolvingSymlinksInPath()
+    let temporaryRoot = URL(fileURLWithPath: "/private/tmp").resolvingSymlinksInPath()
+    try require(source.deletingLastPathComponent().path == temporaryRoot.path && source.lastPathComponent.hasPrefix("dsh2-"),
+                "Only a previous disposable acceptance run can supply public downloads.")
+    let files = FileManager.default
+    let npmCache = root.url.appendingPathComponent("npm-cache")
+    try files.createDirectory(at: npmCache, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    try files.copyItem(at: source.appendingPathComponent("npm-cache/_cacache"), to: npmCache.appendingPathComponent("_cacache"))
+    let nodeRoot = root.url.appendingPathComponent("node")
+    try files.createDirectory(at: nodeRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    let nodes = try files.contentsOfDirectory(at: source.appendingPathComponent("node"), includingPropertiesForKeys: nil,
+                                              options: [.skipsHiddenFiles])
+    for node in nodes {
+        let manifest = "runtime.json"
+        let cached = try JSONDecoder().decode(NodeRuntimeIdentity.self, from: Data(contentsOf: node.appendingPathComponent(manifest)))
+        let destination = nodeRoot.appendingPathComponent(node.lastPathComponent)
+        try files.copyItem(at: node, to: destination)
+        try require(try FileHasher.sha256(node.appendingPathComponent("bin/node")) ==
+                    FileHasher.sha256(destination.appendingPathComponent("bin/node")), "Copied managed Node binary changed.")
+        let reused = NodeRuntimeIdentity(id: cached.id, version: cached.version, abi: cached.abi, os: cached.os, arch: cached.arch,
+                                         downloadURL: cached.downloadURL, sha256: cached.sha256,
+                                         signatureStatus: cached.signatureStatus, directory: AbsolutePath(destination.path)!)
+        try JSONEncoder().encode(reused).write(to: destination.appendingPathComponent(manifest), options: .atomic)
+    }
+    print("Using official Node and npm download caches from the isolated cold run with a fresh environment.")
+}
 
-        let alpha = try await registry.resolve(.npmDistTag(name: "alpha"), packageName: RegistryConfiguration.dshPackageName, forceRefresh: true)
-        let latest = try await registry.resolve(.npmDistTag(name: "latest"), packageName: RegistryConfiguration.dshPackageName, forceRefresh: true)
-        let alphaNode = try await node.ensureInstalled(try await node.selectNode(for: alpha.engines, policy: .latestLTSCompatible))
-        let latestNode = try await node.ensureInstalled(try await node.selectNode(for: latest.engines, policy: .latestLTSCompatible))
+/// Exercise the exact URL the production runtime passes to the default browser.
+/// An ephemeral client reads the official HTML without logging the URL or cookies.
+@MainActor
+private final class VerifyWeb: WebURLOpening {
+    let handoff: Bool
+    private var launchTokens: Set<String> = []
+    private var sessionCookie: String?
 
-        guard alpha.version != latest.version else {
-            throw SmokeError("live.channels_coincide", "The current alpha and latest tags do not provide two distinct versions for this upgrade test.")
-        }
-        let existing = try await instances.snapshot()
-        var existingAlpha: Instance?
-        var existingLatest: Instance?
-        for instance in existing {
-            let installedVersion = await version(of: instance, generations: generations)
-            if instance.profileName == "live-alpha", installedVersion == alpha.version, existingAlpha == nil { existingAlpha = instance }
-            if instance.profileName == "live-latest", installedVersion == latest.version, existingLatest == nil { existingLatest = instance }
-        }
-        let alphaInstance: Instance
-        if let existingAlpha { alphaInstance = existingAlpha }
-        else {
-            alphaInstance = try await createInstance(name: "Live Alpha", profile: "live-alpha", candidate: alpha, node: alphaNode,
-                                                     managerRoot: managerRoot, instances: instances, generations: generations)
-        }
-        let latestInstance: Instance
-        if let existingLatest { latestInstance = existingLatest }
-        else {
-            latestInstance = try await createInstance(name: "Live Latest", profile: "live-latest", candidate: latest, node: latestNode,
-                                                      managerRoot: managerRoot, instances: instances, generations: generations)
-        }
+    init(handoff: Bool) { self.handoff = handoff }
 
-        let cleanupIDs = [alphaInstance.id, latestInstance.id]
-        do {
-            let webLogs = await LiveWebAcceptance.startLogging(events: events, managerRoot: managerRoot)
-            let firstHealth = HealthProbe(readyEvidence: initialSupervisor, configuration: HealthProbeConfiguration(enableAPIEnhancement: false))
-            let runningA = try await startAndWait(instance: alphaInstance, generations: generations, supervisor: initialSupervisor, health: firstHealth)
-            await initialSupervisor.detach(instanceID: alphaInstance.id)
-            let rejectingSupervisor = makeSupervisor(inspector: MismatchedStartTime(pid: runningA.handle.pid))
-            do {
-                _ = try await rejectingSupervisor.adopt(instanceID: alphaInstance.id)
-                throw SmokeError("live.identity_accepted", "A manager accepted a process with a different start time.")
-            } catch let error as ProcessError where ["process.invalid_receipt", "process.identity_mismatch"].contains(error.code) {
-                writer.emit(["rejectedBy": error.code, "changedField": "child.startTime"], event: "live-identity-rejection")
-            }
-            guard let adopted = try await supervisor.adopt(instanceID: alphaInstance.id), adopted == runningA.handle,
-                  await initialSupervisor.handle(for: alphaInstance.id) == nil else {
-                throw SmokeError("live.adopt_failed", "A fresh supervisor did not adopt the original launch identity.")
-            }
-            let adoptedReady = try await waitForHealth(handle: adopted, supervisor: supervisor, health: health)
-            writer.emit(["launchID": adopted.launchID.rawValue, "pid": String(adopted.pid)], event: "live-detach-adopt")
-            try await LiveWebAcceptance.verify(handle: adopted, evidence: evidence, health: health, logs: webLogs,
-                                                managerRoot: managerRoot, writer: writer, openBrowser: options.flag("open-browser"))
-            let runningB = try await startAndWait(instance: latestInstance, generations: generations, supervisor: supervisor, health: health)
-            let dataA = try await generations.data(id: adopted.dataGenerationID)
-            let dataB = try await generations.data(id: runningB.handle.dataGenerationID)
-            guard adopted.pid != runningB.handle.pid, adoptedReady.ready.port != runningB.ready.port,
-                  dataA.dshHome != dataB.dshHome, dataA.agentsHome != dataB.agentsHome else {
-                throw SmokeError("live.isolation_failed", "The two live instances did not have independent processes, ports, and homes.")
-            }
-            try verifySeparateHomes(dataA, dataB)
-            _ = try await supervisor.stop(instanceID: alphaInstance.id, policy: .graceful(timeout: .seconds(10)))
-            _ = try await waitForHealth(handle: runningB.handle, supervisor: supervisor, health: health)
-            writer.emit(LiveIsolation(instanceA: alphaInstance.id, instanceB: latestInstance.id,
-                                      pidA: adopted.pid, pidB: runningB.handle.pid, portA: Int(adoptedReady.ready.port),
-                                      portB: Int(runningB.ready.port), homesIndependent: true, bothReady: true),
-                        event: "live-isolation", testId: "T41")
-
-            let oldActivationID = try requireActivation(alphaInstance)
-            let oldActivation = try await generations.activation(id: oldActivationID)
-            try await verifyPortConflict(instance: alphaInstance, activation: oldActivation, competitor: runningB,
-                                         records: LaunchRecordStore(root: managerRoot), supervisor: supervisor, health: health, writer: writer)
-            let installerA = LiveApprovingInstaller(base: DSHInstaller(instanceID: alphaInstance.id, managerRoot: managerRoot))
-            let generationStore = StorageGenerationStore(root: managerRoot, generations: generations, cloner: cloner, instances: instances)
-            let updater = UpdateCoordinator(root: managerRoot,
-                                            registry: registry,
-                                            node: node,
-                                            installer: installerA,
-                                            instances: instances,
-                                            generations: generationStore,
-                                            supervisor: supervisor,
-                                            health: health,
-                                            evidence: checkedEvidence,
-                                            backups: backups,
-                                            diskSpace: ImportantUsageDiskSpaceProbe(),
-                                            sizing: AppBackupSizing(generations: generationStore),
-                                            portChecking: AppPortChecker())
-            let available = try await updater.check(instanceID: alphaInstance.id, channel: latest.channel, forceRefresh: true)
-            guard available.updateAvailable, available.candidate.version == latest.version,
-                  available.candidate.registry.integrity == latest.registry.integrity else {
-                throw SmokeError("live.target_changed", "The latest channel changed during acceptance.")
-            }
-            let previousReadyIDs = Set(try await updater.history(instanceID: alphaInstance.id).filter {
-                $0.phase.serializedName == "READY"
-            }.map(\.id))
-            let prepared = try await updater.prepare(instanceID: alphaInstance.id, target: available.candidate)
-            guard case .ready(let stagedRelease) = prepared.phase else {
-                throw SmokeError("live.stage_not_ready", "Preparation did not return a ready release.")
-            }
-            let reusedReady = previousReadyIDs.contains(prepared.id)
-            let callsThisRun = await installerA.stageCount
-            let stageEntries = try await updater.journalEntries(for: prepared.id).filter { $0.idempotencyKey == "installer.stage" }
-            let successfulStages = stageEntries.filter {
-                $0.kind == .result && $0.details["result"] == stagedRelease.installKey.rawValue
-            }
-            let stagingCount = successfulStages.count
-            guard stagingCount == 1, stageEntries.count == 2, stageEntries.first?.kind == .intent,
-                  callsThisRun == (reusedReady ? 0 : 1) else {
-                throw SmokeError("live.stage_count_mismatch", "The stage calls and successful durable install result do not agree.")
-            }
-            let confirmation = InstallConfirmation(confirmsStopInstance: true,
-                                                   acknowledgesTaskStateUnknown: true,
-                                                   acknowledgesDataMigration: true,
-                                                   acknowledgesRollbackLimits: true,
-                                                   confirmedAt: Date())
-            let updated = try await updater.install(prepared.id, confirmation: confirmation)
-            let updatedInstance = try await requireInstance(alphaInstance.id, instances: instances)
-            guard case .committed(let updatedID, .updated) = updated.phase,
-                  updatedInstance.currentActivationID == updatedID, stagingCount == 1,
-                  await version(of: updatedInstance, generations: generations) == latest.version else {
-                throw SmokeError("live.update_failed", "The real update did not commit the latest exact version.")
-            }
-            writer.emit(LiveUpdate(instanceID: alphaInstance.id,
-                                   fromVersion: alpha.version.description,
-                                   toVersion: latest.version.description,
-                                   phase: updated.phase.serializedName,
-                                   stagingInstallCount: stagingCount, stageCallsThisRun: callsThisRun,
-                                   reusedReady: reusedReady, transactionID: prepared.id), event: "live-update", testId: "T24")
-
-            let updatedActivation = try await generations.activation(id: updatedID)
-            let updatedData = try await generations.data(id: updatedActivation.dataGenerationID)
-            guard updatedData.id != dataA.id else { throw SmokeError("live.shared_update_data", "Update reused the active data generation.") }
-            let marker = ".dsh-manager-live-" + UUID().uuidString
-            let markerURL = updatedData.dshHome.url.appendingPathComponent(marker)
-            let markerData = Data(UUID().uuidString.utf8)
-            try markerData.write(to: markerURL, options: .withoutOverwriting)
-            defer { try? FileManager.default.removeItem(at: markerURL) }
-            let rolledBack = try await updater.activateHistorical(oldActivationID, confirmation: confirmation)
-            let rolledBackInstance = try await requireInstance(alphaInstance.id, instances: instances)
-            let retained = try Data(contentsOf: markerURL) == markerData
-            guard case .committed(let restoredID, _) = rolledBack.phase, restoredID == oldActivationID,
-                  retained, !FileManager.default.fileExists(atPath: dataA.dshHome.url.appendingPathComponent(marker).path),
-                  rolledBackInstance.currentActivationID == oldActivationID,
-                  await version(of: rolledBackInstance, generations: generations) == alpha.version else {
-                throw SmokeError("live.rollback_failed", "The explicit historical rollback did not restore the previous activation.")
-            }
-            writer.emit(LiveRollback(instanceID: alphaInstance.id,
-                                     restoredVersion: alpha.version.description,
-                                     phase: rolledBack.phase.serializedName,
-                                     newDataRetained: retained), event: "live-rollback", testId: "T26")
-
-            await checkedEvidence.rejectNextObservation(for: updatedID)
-            let failed = try await updater.activateHistorical(updatedID, confirmation: confirmation)
-            let afterFailure = try await requireInstance(alphaInstance.id, instances: instances)
-            guard await checkedEvidence.didInject, case .committed(let recoveredID, .restoredPrevious) = failed.phase,
-                  recoveredID == oldActivationID, afterFailure.currentActivationID == recoveredID,
-                  let recovered = await supervisor.handle(for: alphaInstance.id), recovered.activationID == recoveredID,
-                  try Data(contentsOf: markerURL) == markerData else {
-                throw SmokeError("live.failed_switch_not_recovered", "The post-switch fault did not restore the running previous activation and retain the newer data.")
-            }
-            _ = try await waitForHealth(handle: recovered, supervisor: supervisor, health: health)
-            writer.emit(["fault": "injected_missing_health_evidence_after_switch", "restoredActivation": recoveredID.rawValue,
-                         "targetActivation": updatedID.rawValue], event: "live-update-failure-rollback")
-            _ = try await supervisor.stop(instanceID: latestInstance.id, policy: .graceful(timeout: .seconds(10)))
-            _ = try await supervisor.stop(instanceID: alphaInstance.id, policy: .graceful(timeout: .seconds(10)))
-            writer.emit(LiveSummary(status: "PASS", alphaVersion: alpha.version.description,
-                                    latestVersion: latest.version.description,
-                                    multiInstanceIsolation: true,
-                                    realUpdate: true,
-                                    explicitRollback: true,
-                                    rootRetained: root.isRetained), event: "live-summary")
-            return 0
-        } catch {
-            for id in cleanupIDs {
-                // Both managers use this run's memory-only credentials. Stop revalidates the full receipt.
-                do {
-                    _ = try await supervisor.stop(instanceID: id, policy: .graceful(timeout: .seconds(10)))
-                } catch let stopError as ProcessError where stopError.code == "process.not_running" {
-                    continue
-                } catch {
-                    mayCleanRoot = false
-                    writer.emit(["instanceID": id.rawValue, "code": (error as? any DomainError)?.code ?? "unconfirmed"],
-                                event: "live-cleanup", status: "FAIL")
-                }
-            }
-            throw error
+    func open(_ url: URL) async throws {
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let token = parts.queryItems?.first(where: { $0.name == "token" })?.value, !token.isEmpty else {
+            throw SmokeError("live.web", "Official browser handoff was missing its launch token.")
         }
+        let firstHandoff = launchTokens.isEmpty
+        launchTokens.insert(token)
+        guard firstHandoff else { return }
+        let transport = LiveHealthRequestPerformer()
+        parts.query = nil
+        let clean = parts.url!
+        let unauthorized = try await transport.perform(URLRequest(url: clean))
+        let authorized = try await transport.perform(URLRequest(url: url))
+        try require(unauthorized.statusCode == 401 && authorized.statusCode == 303, "official authentication handshake")
+        guard let header = authorized.headers.first(where: { $0.key.lowercased() == "set-cookie" })?.value,
+              let cookie = header.components(separatedBy: ";").first,
+              let value = cookie.split(separator: "=", maxSplits: 1).last, value != cookie else {
+            throw SmokeError("live.web", "missing session cookie")
+        }
+        sessionCookie = String(value)
+        var request = URLRequest(url: clean)
+        request.setValue(cookie, forHTTPHeaderField: "Cookie")
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let (html, response) = try await session.data(for: request)
+        try require((response as? HTTPURLResponse)?.statusCode == 200 &&
+                    String(decoding: html, as: UTF8.self).lowercased().contains("<html"), "official Web UI HTML")
+        if handoff { try await SystemBrowserOpener().open(url) }
+        print("PASS official Web 401 → 303 + cookie → HTML 200; default browser handoff =", handoff)
     }
 
-    private static func createInstance(name: String,
-                                       profile: String,
-                                       candidate: RegistryCandidate,
-                                       node: NodeRuntimeIdentity,
-                                       managerRoot: AbsolutePath,
-                                       instances: InstanceStore,
-                                       generations: GenerationStore) async throws -> Instance {
-        let dataID = DataGenerationID(UUID().uuidString)
-        let dataRoot = managerRoot.appending("data-generations")!.appending(dataID.rawValue)!
-        let dshHome = dataRoot.appending("dsh-home")!
-        let agentsHome = dataRoot.appending("agents-home")!
-        for path in [dataRoot, dshHome, agentsHome] { try makePrivateDirectory(path) }
-        let instance = try await instances.create(InstanceDraft(displayName: name,
-                                                                profileName: profile,
-                                                                dshHome: dshHome,
-                                                                agentsHome: agentsHome,
-                                                                portPolicy: .automatic,
-                                                                launchArguments: [.trustedHost(loopbackLiteral: "127.0.0.1")],
-                                                                autoStart: false,
-                                                                desiredChannel: candidate.channel))
-        let installer = LiveApprovingInstaller(base: DSHInstaller(instanceID: instance.id, managerRoot: managerRoot))
-        let prepared = try await installer.prepare(candidate: candidate, node: node, progress: { _ in })
-        let staged = try await installer.stage(prepared: prepared, node: node, progress: { _ in })
-        let runtime = try await installer.publish(staged)
-        let data = DataGeneration(id: dataID, instanceID: instance.id, parentID: nil, directory: dataRoot,
-                                  dshHome: dshHome, agentsHome: agentsHome, manifestHash: "", state: .preparing, createdAt: Date())
-        let publishedData = try await generations.publishData(data)
-        let smoke = try await installer.smokeTest(runtime, dataGeneration: publishedData)
-        guard smoke.passed else { throw SmokeError("live.create_smoke_failed", "The new live instance failed smoke testing.") }
-        let activation = try await generations.publishActivation(instanceID: instance.id,
-                                                                 runtimeGenerationID: runtime.id,
-                                                                 dataGenerationID: publishedData.id,
-                                                                 activatedAt: Date())
-        _ = try await generations.activate(activation, previousActivationID: nil, instanceID: instance.id, expectedRevision: instance.revision)
-        return try await requireInstance(instance.id, instances: instances)
-    }
-
-    private static func startAndWait(instance: Instance,
-                                     generations: GenerationStore,
-                                     supervisor: DSHManagerRuntime.ProcessSupervisor,
-                                     health: HealthProbe) async throws -> (handle: ProcessHandle, ready: ReadyURL, report: HealthReport) {
-        let activationID = try requireActivation(instance)
-        let activation = try await generations.activation(id: activationID)
-        let handle = try await supervisor.start(instance: instance, activation: activation, options: LaunchOptions(noOpen: true))
-        return try await waitForHealth(handle: handle, supervisor: supervisor, health: health)
-    }
-
-    private static func waitForHealth(handle: ProcessHandle, supervisor: DSHManagerRuntime.ProcessSupervisor,
-                                      health: HealthProbe) async throws -> (handle: ProcessHandle, ready: ReadyURL, report: HealthReport) {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(90))
-        var lastFailure = "no_ready_log"
-        while ContinuousClock.now < deadline {
-            guard await supervisor.isAlive(handle) else { throw SmokeError("live.process_exited", "The process exited before authenticated readiness.") }
-            if let ready = await supervisor.readyEvidence(for: handle) {
-                let report = await health.probe(handle: handle, readyURL: ready.cleanURL, startupToken: ready.startupToken)
-                if report.coreReadyEvidenceSatisfied { return (handle, ready, report) }
-                lastFailure = report.failureReason ?? "authentication_unconfirmed"
-            }
-            try await Task.sleep(for: .seconds(1))
+    func verifyLogs(_ events: [LogEvent], root: TestRoot) throws {
+        guard launchTokens.count >= 2, let sessionCookie, !events.isEmpty,
+              let files = FileManager.default.enumerator(at: root.url.appendingPathComponent("logs"),
+                                                         includingPropertiesForKeys: nil) else {
+            throw SmokeError("live.logs", "Insufficient actual authentication evidence or runtime logs.")
         }
-        throw SmokeError("live.ready_timeout", "DSH readiness timed out (\(lastFailure)).")
-    }
-
-    private static func verifySeparateHomes(_ a: DataGeneration, _ b: DataGeneration) throws {
-        for (home, other) in [(a.dshHome, b.dshHome), (b.agentsHome, a.agentsHome)] {
-            let name = ".dsh-manager-live-" + UUID().uuidString
-            let path = home.url.appendingPathComponent(name)
-            try Data(name.utf8).write(to: path, options: .withoutOverwriting)
-            defer { try? FileManager.default.removeItem(at: path) }
-            guard !FileManager.default.fileExists(atPath: other.url.appendingPathComponent(name).path) else {
-                throw SmokeError("live.shared_home", "An instance canary was visible in the other instance.")
-            }
+        let secrets = launchTokens.union([sessionCookie])
+        func safe(_ text: String) -> Bool { !secrets.contains(where: text.contains) }
+        try require(events.contains { $0.source == .stdout && $0.message.hasPrefix("dsh web:") },
+                    "No browser startup log was visible.")
+        let displayed = String(decoding: try JSONEncoder().encode(events), as: UTF8.self)
+        try require(safe(displayed), "An actual browser credential appeared in displayed logs.")
+        var count = 0
+        var hasStartupLog = false
+        for case let file as URL in files where file.pathExtension == "jsonl" {
+            let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+            try require(safe(text), "An actual browser credential appeared in persisted logs.")
+            hasStartupLog = hasStartupLog || text.contains("dsh web:")
+            count += 1
         }
-    }
-
-    private static func verifyPortConflict(instance: Instance, activation: ActivationRecord,
-                                           competitor: (handle: ProcessHandle, ready: ReadyURL, report: HealthReport),
-                                           records: LaunchRecordStore, supervisor: DSHManagerRuntime.ProcessSupervisor,
-                                           health: HealthProbe, writer: JSONLWriter) async throws {
-        let port = competitor.ready.port
-        let handle = try await supervisor.start(instance: instance, activation: activation, options: LaunchOptions(requestedPort: port, noOpen: true))
-        let deadline = ContinuousClock.now.advanced(by: .seconds(30))
-        while ContinuousClock.now < deadline {
-            if await supervisor.readyEvidence(for: handle) != nil {
-                throw SmokeError("live.occupied_port_ready", "A conflicting launch reported readiness on an occupied port.")
-            }
-            if let record = try await records.loadHelper(instanceID: instance.id, launchID: handle.launchID), let exit = record.exit,
-               exit.exitCode != 0, !exit.isExpected {
-                _ = try await waitForHealth(handle: competitor.handle, supervisor: supervisor, health: health)
-                writer.emit(["port": Int(port), "conflictingExitCode": Int(exit.exitCode), "unaffectedPID": Int(competitor.handle.pid)],
-                            event: "live-port-conflict")
-                return
-            }
-            try await Task.sleep(for: .milliseconds(100))
-        }
-        throw SmokeError("live.port_conflict_unconfirmed", "The conflicting process did not exit with an observed failure.")
-    }
-
-    private static func version(of instance: Instance, generations: GenerationStore) async -> SemanticVersion? {
-        guard let id = instance.currentActivationID,
-              let activation = try? await generations.activation(id: id),
-              let runtime = try? await generations.runtime(id: activation.runtimeGenerationID) else { return nil }
-        return runtime.release.prepared.candidate.version
-    }
-
-    private static func requireActivation(_ instance: Instance) throws -> ActivationID {
-        guard let id = instance.currentActivationID else { throw SmokeError("live.activation_missing", "The instance has no current activation.") }
-        return id
-    }
-
-    private static func requireInstance(_ id: InstanceID, instances: InstanceStore) async throws -> Instance {
-        guard let instance = try await instances.instance(id: id) else { throw SmokeError("live.instance_missing", "The live instance disappeared.") }
-        return instance
+        try require(count > 0 && hasStartupLog, "No persisted browser startup log was checked.")
+        print("PASS log redaction checked", launchTokens.count, "actual launch tokens and a session cookie across",
+              events.count, "visible entries and", count, "persisted segments")
     }
 }
 
-private func makePrivateDirectory(_ path: AbsolutePath) throws {
-    try FileManager.default.createDirectory(at: path.url, withIntermediateDirectories: true,
-                                            attributes: [.posixPermissions: 0o700])
-    try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.rawValue)
+private func failSwitchAfterWriting(runtime: DSHRuntime, target: InstalledVersion, root: TestRoot) async throws {
+    let cli = URL(fileURLWithPath: target.executable.rawValue)
+    let prefix = root.url.resolvingSymlinksInPath().path + "/versions/" + target.id + "/"
+    try require(cli.resolvingSymlinksInPath().path.hasPrefix(prefix), "Fault fixture target escaped its disposable install.")
+    let original = try Data(contentsOf: cli)
+    let fault = """
+    import('node:fs').then(({ writeFileSync }) => {
+      writeFileSync(process.env.DSH_HOME + '/AGENTS.md', 'failed target changed instructions');
+      writeFileSync(process.env.DSH_AGENTS_HOME + '/skills/continuity/SKILL.md', 'failed target changed skill');
+      writeFileSync(process.env.DSH_HOME + '/../../fault-write-confirmed', 'both writes completed');
+      setTimeout(() => process.exit(42), 1200);
+    });
+    """
+    try Data(fault.utf8).write(to: cli, options: .atomic)
+    let failure: (any Error)?
+    do {
+        try await runtime.switchVersion(id: target.id)
+        failure = nil
+    } catch {
+        failure = error
+    }
+    try original.write(to: cli, options: .atomic)
+    try require(try Data(contentsOf: cli) == original, "The original official target CLI was not restored.")
+    guard case .switchFailed(recovered: true)? = failure as? DSHRuntimeError else {
+        if let failure { throw failure }
+        throw SmokeError("live.rollback", "The injected failing program unexpectedly completed startup.")
+    }
+    try require(FileManager.default.fileExists(atPath: root.url.appendingPathComponent("fault-write-confirmed").path),
+                "The failed target did not reach both fixture writes.")
 }
 
-private actor LiveApprovingInstaller: DSHInstalling {
-    private(set) var stageCount = 0
-    init(base: DSHInstaller) { self.base = base }
-    let base: DSHInstaller
-    func prepare(candidate: RegistryCandidate, node: NodeRuntimeIdentity,
-                 progress: @escaping @Sendable (InstallProgress) -> Void) async throws -> PreparedRelease {
-        try await base.prepare(candidate: candidate, node: node, progress: progress)
+private func causeUnexpectedExit(_ snapshot: DSHRuntimeSnapshot, root: TestRoot) throws {
+    guard let launch = snapshot.launchID, UUID(uuidString: launch.rawValue) != nil,
+          let pid = snapshot.processID, pid > 1, let version = snapshot.current else {
+        throw SmokeError("live.process", "No verified isolated launch to exercise.")
     }
-    func stage(prepared: PreparedRelease, node: NodeRuntimeIdentity,
-               progress: @Sendable (InstallProgress) -> Void) async throws -> StagedInstall {
-        stageCount += 1
-        return try await LifecycleScriptReview.$request.withValue({ disclosed in disclosed == prepared }) {
-            try await base.stage(prepared: prepared, node: node, progress: progress)
+    let receipt = root.url.appendingPathComponent("runner/" + launch.rawValue + ".json")
+    let record = try JSONDecoder().decode(HelperLaunchRecord.self, from: Data(contentsOf: receipt))
+    let inspector = LiveProcessIdentityInspector()
+    let nodeRoot = root.url.resolvingSymlinksInPath().path + "/node/"
+    let recordedNode = record.executablePath.url.resolvingSymlinksInPath().path
+    try require(record.exit == nil && record.launchID == launch && record.versionID == version.id &&
+                record.bootID == inspector.bootID() && record.child.pid == pid &&
+                recordedNode.hasPrefix(nodeRoot) && recordedNode == version.nodeExecutable.url.resolvingSymlinksInPath().path &&
+                inspector.identity(for: pid)?.matches(record.child) == true, "Isolated child identity mismatch before exit.")
+    try require(Darwin.kill(pid, SIGTERM) == 0, "Could not terminate the verified disposable child.")
+}
+
+@MainActor
+func runLive(root: TestRoot, openBrowser: Bool) async throws {
+    let keychain = MemoryKeychain()
+    let helperURL = URL(fileURLWithPath: CommandLine.arguments[0]).standardizedFileURL
+        .resolvingSymlinksInPath().deletingLastPathComponent().appendingPathComponent("DSHNodeHelper")
+    let helper = AbsolutePath(helperURL.path)!
+    func makeRuntime() -> DSHRuntime { DSHRuntime(root: root.path, helperExecutable: helper, keychain: keychain) }
+    let fixed = EnvironmentStore(root: root.path).environment
+    var runtime = makeRuntime()
+    let web = VerifyWeb(handoff: openBrowser)
+    print("Live isolation:", root.path)
+    do {
+        try reuseOfficialDownloads(in: root)
+        _ = try await runtime.bootstrap()
+        let tags = try await runtime.checkForUpdates()
+        guard let alpha = tags.first(where: { $0.name == "alpha" }),
+              let baseline = tags.filter({ $0.resolvedVersion < alpha.resolvedVersion }).max(by: { $0.resolvedVersion < $1.resolvedVersion }) else {
+            throw SmokeError("live.channels", "Two distinct ordered official channel releases are required by this scenario.")
         }
-    }
-    func publish(_ staged: StagedInstall) async throws -> RuntimeGeneration { try await base.publish(staged) }
-    func smokeTest(_ generation: RuntimeGeneration, dataGeneration: DataGeneration) async throws -> SmokeReport {
-        try await base.smokeTest(generation, dataGeneration: dataGeneration)
-    }
-    func quarantine(_ generation: RuntimeGeneration, reason: InstallError) async {
-        await base.quarantine(generation, reason: reason)
-    }
-}
-
-private struct MismatchedStartTime: ProcessIdentityInspecting {
-    let pid: Int32
-    let base = LiveProcessIdentityInspector()
-    func bootID() -> String? { base.bootID() }
-    func identity(for candidate: Int32) -> HelperProcessIdentity? {
-        guard var identity = base.identity(for: candidate) else { return nil }
-        if candidate == pid { identity.startTime += 1 }
-        return identity
-    }
-}
-
-private actor LiveFaultEvidence: StartupEvidenceProviding {
-    private let base: any StartupEvidenceProviding
-    private var failActivation: ActivationID?
-    private(set) var didInject = false
-
-    init(base: any StartupEvidenceProviding) { self.base = base }
-    func rejectNextObservation(for activation: ActivationID) { failActivation = activation }
-    func evidence(for handle: ProcessHandle) async throws -> StartupEvidence {
-        let observed = try await base.evidence(for: handle)
-        if handle.activationID == failActivation {
-            failActivation = nil
-            didInject = true
-            throw SmokeError("live.injected_health_failure", "Injected post-switch health failure.")
+        print("Registry:", baseline.name, baseline.resolvedVersion, "→", alpha.name, alpha.resolvedVersion)
+        try await runtime.install(channel: baseline.name)
+        var snapshot = try await runtime.snapshot()
+        guard let first = snapshot.current, first.exactVersion == baseline.resolvedVersion else {
+            throw SmokeError("live.install", "First installation did not select the registry version.")
         }
-        return observed
+        if snapshot.service == .stopped { try await runtime.start() }
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.service == .running && snapshot.launchID != nil, "initial launch")
+        try await runtime.openInBrowser(using: web)
+        print("PASS first installation and launch", first.exactVersion)
+
+        let instruction = fixed.dshHome.url.appendingPathComponent("AGENTS.md")
+        let skill = fixed.agentsHome.url.appendingPathComponent("skills/continuity/SKILL.md")
+        let initial = Data("# Project instructions\nUse British English for this isolated test.\n".utf8)
+        let edited = Data("# Project instructions\nUse Japanese for this isolated test.\n".utf8)
+        let skillBody = Data("---\nname: continuity\ndescription: Read the continuity fixture.\n---\nRead the project instructions.\n".utf8)
+        try FileManager.default.createDirectory(at: skill.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try initial.write(to: instruction, options: .atomic)
+        try skillBody.write(to: skill, options: .atomic)
+        let initialLaunch = snapshot.launchID
+        let initialPID = snapshot.processID
+        await runtime.detach()
+        runtime = makeRuntime()
+        snapshot = try await runtime.bootstrap()
+        try require(snapshot.service == .running && snapshot.launchID == initialLaunch && snapshot.processID == initialPID, "process reattachment")
+        try await runtime.setChannel(alpha.name)
+        _ = try await runtime.checkForUpdates()
+        _ = try await runtime.prepareUpdate()
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.launchID == initialLaunch && snapshot.current?.id == first.id &&
+                    snapshot.preparedVersion?.exactVersion == alpha.resolvedVersion, "background preparation interrupted running DSH")
+        print("PASS background preparation and reattachment kept PID and launch identity")
+        try await runtime.applyPreparedUpdate()
+        snapshot = try await runtime.snapshot()
+        guard let second = snapshot.current, second.exactVersion == alpha.resolvedVersion,
+              snapshot.service == .running,
+              let backup = snapshot.backups.first(where: { $0.version == first.exactVersion }) else {
+            throw SmokeError("live.update", "New version, healthy process or pre-update backup missing.")
+        }
+        try require(try Data(contentsOf: instruction) == initial && Data(contentsOf: skill) == skillBody, "update data continuity")
+        print("PASS update", first.exactVersion, "→", second.exactVersion, "with both homes unchanged")
+        try await runtime.openInBrowser(using: web)
+        try edited.write(to: instruction, options: .atomic)
+        let beforeFault = snapshot.launchID
+        try await failSwitchAfterWriting(runtime: runtime, target: first, root: root)
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.service == .running && snapshot.current?.id == second.id && !snapshot.recoveryPending &&
+                    snapshot.launchID != beforeFault && (try? Data(contentsOf: instruction)) == edited &&
+                    (try? Data(contentsOf: skill)) == skillBody, "failed program did not recover old runtime and checkpoint")
+        try await runtime.openInBrowser(using: web)
+        print("PASS failed program wrote to both homes, checkpoint restored and previous version restarted")
+
+        try await runtime.switchVersion(id: first.id)
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.service == .running && snapshot.current?.id == first.id &&
+                    (try? Data(contentsOf: instruction)) == edited && (try? Data(contentsOf: skill)) == skillBody, "rollback lost newer data")
+        print("PASS program rollback retained work written after update")
+        try await runtime.openInBrowser(using: web)
+
+        try await runtime.restoreBackup(id: backup.id)
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.current?.id == first.id && (try? Data(contentsOf: instruction)) == initial &&
+                    (try? Data(contentsOf: skill)) == skillBody, "independent restore did not recover both homes")
+        print("PASS explicit backup restore recovered prior contents without changing program")
+        try await runtime.openInBrowser(using: web)
+        try await runtime.restart()
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.service == .running, "restart")
+        try await runtime.openInBrowser(using: web)
+
+        let endingLaunch = snapshot.launchID
+        try causeUnexpectedExit(snapshot, root: root)
+        let deadline = ContinuousClock.now.advanced(by: .seconds(25))
+        repeat {
+            try await Task.sleep(for: .milliseconds(250))
+            snapshot = try await runtime.snapshot()
+        } while ContinuousClock.now < deadline && (snapshot.launchID == endingLaunch || snapshot.service != .running)
+        try require(snapshot.service == .running && snapshot.launchID != endingLaunch && snapshot.current?.id == first.id,
+                    "DSH failed to restart after the unexpected exit")
+        let restartedID = snapshot.launchID
+        try await runtime.openInBrowser(using: web)
+        print("PASS unexpected verified child exit recovered with a new launch of the same installed version")
+
+        try await runtime.setHistoryLimit(0)
+        snapshot = try await runtime.snapshot()
+        try require(snapshot.history.map(\.id) == [first.id] && snapshot.current?.id == first.id &&
+                    snapshot.launchID == restartedID && snapshot.service == .running &&
+                    FileManager.default.fileExists(atPath: first.executable.rawValue) &&
+                    !FileManager.default.fileExists(atPath: second.directory.rawValue),
+                    "history cleanup failed to remove the older program or protect the running program")
+        print("PASS history limit 0 removed the inactive program and preserved the running launch")
+
+        let logs = try await runtime.recentLogs()
+        try require(logs.contains { $0.message == "DSH recovered after its confirmed exit." },
+                    "The confirmed unexpected-exit recovery log was missing.")
+        try web.verifyLogs(logs, root: root)
+        try await runtime.stop()
+        await runtime.detach()
+        runtime = makeRuntime()
+        snapshot = try await runtime.bootstrap()
+        try require(snapshot.service == .stopped, "explicit stop was undone on same boot")
+        await runtime.detach()
+        print("PASS restart, logs, stop and stopped-state persistence")
+    } catch {
+        // This service and all its files belong exclusively to the disposable test root.
+        try? await runtime.recoverInterruptedOperation()
+        try? await runtime.stop()
+        await runtime.detach()
+        throw error
     }
-}
-
-private struct LiveIsolation: Encodable {
-    let instanceA: InstanceID
-    let instanceB: InstanceID
-    let pidA: Int32
-    let pidB: Int32
-    let portA: Int
-    let portB: Int
-    let homesIndependent: Bool
-    let bothReady: Bool
-}
-
-private struct LiveUpdate: Encodable {
-    let instanceID: InstanceID
-    let fromVersion: String
-    let toVersion: String
-    let phase: String
-    let stagingInstallCount: Int
-    let stageCallsThisRun: Int
-    let reusedReady: Bool
-    let transactionID: UpdateTransactionID
-}
-
-private struct LiveRollback: Encodable {
-    let instanceID: InstanceID
-    let restoredVersion: String
-    let phase: String
-    let newDataRetained: Bool
-}
-
-private struct LiveSummary: Encodable {
-    let status: String
-    let alphaVersion: String
-    let latestVersion: String
-    let multiInstanceIsolation: Bool
-    let realUpdate: Bool
-    let explicitRollback: Bool
-    let rootRetained: Bool
 }

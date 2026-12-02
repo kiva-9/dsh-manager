@@ -16,7 +16,7 @@ final class ProcessHelperControlClientTests: XCTestCase {
 
         let status = try await session.command(.init(operation: .status), requestID: 1)
         XCTAssertTrue(status.ok)
-        XCTAssertEqual(status.protocolVersion, 1)
+        XCTAssertEqual(status.protocolVersion, 2)
         XCTAssertEqual(status.record?.launchID, launchID)
         let childPID = try XCTUnwrap(status.record?.child.pid)
 

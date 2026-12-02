@@ -3,7 +3,7 @@ import Foundation
 import DSHManagerCore
 
 enum BrokerProtocol {
-    static let version = 1
+    static let version = 2
     static let maxFrameBytes = 64 * 1024
     static let challengeLifetime: Duration = .seconds(10)
 }

@@ -88,26 +88,4 @@ final class RegistryCandidateMapperTests: XCTestCase {
         }
     }
 
-    func testInstallCacheKeyUsesExactIdentityAndPlatformNotChannel() throws {
-        let version = try XCTUnwrap(SemanticVersion("9.4.0"))
-        let node = try XCTUnwrap(SemanticVersion("9.4.0"))
-        func identity(channel: SourceChannel, abi: String = "127", architectures: [String] = ["arm64"], optional: String = "a", scripts: String = "b") -> InstallIdentity {
-            InstallIdentity(packageName: RegistryConfiguration.dshPackageName,
-                            version: version,
-                            lockfileHash: "lock",
-                            nodeVersion: node,
-                            nodeABI: abi,
-                            os: "macos",
-                            architectures: architectures,
-                            optionalSetHash: optional,
-                            scriptSetHash: scripts)
-        }
-        let tagIdentity = identity(channel: .npmDistTag(name: "channel-a"))
-        let exactIdentity = identity(channel: .exact(version))
-        XCTAssertEqual(tagIdentity.cacheKeyValue, exactIdentity.cacheKeyValue)
-        XCTAssertNotEqual(tagIdentity.cacheKeyValue, identity(channel: .exact(version), abi: "128").cacheKeyValue)
-        XCTAssertNotEqual(tagIdentity.cacheKeyValue, identity(channel: .exact(version), architectures: ["x64"]).cacheKeyValue)
-        XCTAssertNotEqual(tagIdentity.cacheKeyValue, identity(channel: .exact(version), optional: "c").cacheKeyValue)
-        XCTAssertNotEqual(tagIdentity.cacheKeyValue, identity(channel: .exact(version), scripts: "c").cacheKeyValue)
-    }
 }

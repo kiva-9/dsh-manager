@@ -15,7 +15,7 @@ final class BrokerIdentityTests: XCTestCase {
         XCTAssertFalse(record.child.path.isEmpty)
         XCTAssertNotNil(record.child.cdHash)
         XCTAssertFalse(record.bootID.isEmpty)
-        XCTAssertEqual(record.protocolVersion, 1)
+        XCTAssertEqual(record.protocolVersion, 2)
         XCTAssertEqual(record.state, "running")
 
         let socketAttributes = try FileManager.default.attributesOfItem(atPath: fixture.socketURL.path)

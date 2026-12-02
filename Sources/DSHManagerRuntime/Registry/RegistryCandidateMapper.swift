@@ -3,7 +3,6 @@ import Foundation
 
 struct SHA512Integrity: Sendable, Hashable {
     let rawValue: String
-    let digest: Data
 
     init?(parsing rawValue: String) {
         let trimmed = rawValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -16,10 +15,7 @@ struct SHA512Integrity: Sendable, Hashable {
         let canonical = data.base64EncodedString().replacingOccurrences(of: "=", with: "")
         guard canonical == encoded.replacingOccurrences(of: "=", with: "") else { return nil }
         self.rawValue = tokens[0]
-        self.digest = data
     }
-
-    var cacheKey: String { digest.map { String(format: "%02x", $0) }.joined() }
 }
 
 enum RegistryCandidateMapper {

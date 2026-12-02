@@ -42,7 +42,7 @@ public enum ReadyURLParser {
                              launchID: LaunchID,
                              expectedHost: String,
                              expectedPort: UInt16? = nil) throws -> ReadyURL {
-        guard LaunchArgumentPolicy.isLoopbackLiteral(expectedHost) else {
+        guard ["127.0.0.1", "::1"].contains(normalizeHost(expectedHost)) else {
             throw ReadyURLParseError.invalidHost
         }
         let lines = text.components(separatedBy: .newlines)
