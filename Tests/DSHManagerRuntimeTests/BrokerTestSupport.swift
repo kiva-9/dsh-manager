@@ -500,8 +500,11 @@ final class BrokerFixture {
         printf("canaryfd=%d\\n", fcntl(\(canaryFD), F_GETFD) != -1 ? 1 : 0);
         """
         if mode == .burst {
-            let padding = String(repeating: "x", count: 300)
-            body += "for (int i = 1; i <= \(burstLines); i++) { printf(\"line-%d token=secret-canary \(padding)\\n\", i); fflush(stdout); usleep(10000); }\n"
+            let start = root.appendingPathComponent("start-burst").path
+            body += "while (access(\"\(start)\", F_OK) != 0) usleep(5000);\n"
+            // One write exceeds the helper's 4096-byte pipe read, regardless of timer coalescing.
+            let padding = String(repeating: "x", count: 4096)
+            body += "for (int i = 1; i <= \(burstLines); i++) { printf(\"line-%d token=secret-canary \(padding)\\n\", i); fflush(stdout); }\n"
             let finished = root.appendingPathComponent("burst-finished").path
             body += "FILE *done = fopen(\"\(finished)\", \"w\"); if (done) fclose(done);\n"
         }

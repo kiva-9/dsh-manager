@@ -10,6 +10,7 @@ final class BrokerLogChannelTests: XCTestCase {
         XCTAssertTrue(status.ok)
         fixture.close(statusFD)
         _ = try fixture.waitForRecord(state: "detached")
+        try Data().write(to: fixture.rootURL.appendingPathComponent("start-burst"))
         let finished = fixture.rootURL.appendingPathComponent("burst-finished")
         let deadline = Date().addingTimeInterval(12)
         while !FileManager.default.fileExists(atPath: finished.path), Date() < deadline {
@@ -31,7 +32,16 @@ final class BrokerLogChannelTests: XCTestCase {
         XCTAssertEqual(entries.count, 256)
         XCTAssertGreaterThan(entries.first?.sequence ?? 0, 1)
         XCTAssertEqual(entries.last?.sequence, (response.droppedLogCount ?? 0) + UInt64(entries.count))
-        XCTAssertTrue(entries.contains { $0.text.contains("line-400 ") })
+        // The child has flushed stdout, but its last pipe read may still be in flight.
+        let marker = "line-400 "
+        var tail = entries.map(\.text).joined()
+        var previous = try XCTUnwrap(entries.last).sequence
+        while !tail.contains(marker) {
+            let next = try fixture.readLogFrame(fd).entry
+            XCTAssertEqual(next.sequence, previous + 1)
+            tail = String(tail.suffix(marker.count)) + next.text
+            previous = next.sequence
+        }
         for (left, right) in zip(entries, entries.dropFirst()) {
             XCTAssertLessThan(left.sequence, right.sequence)
         }

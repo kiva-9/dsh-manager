@@ -19,7 +19,7 @@
 | Helper | 9 | 1,641 |
 | CArchive | 2 | 40 |
 | **生产合计** | **170** | **28,876** |
-| Swift 测试与夹具 | 108 | 11,040 |
+| Swift 测试与夹具 | 108 | 11,051 |
 | dsh-smoke | 12 | 3,221 |
 | 快照与原生入口验收工具 | 5 | 650 |
 | 构建、打包与验收脚本 | 19 | 600 |
@@ -77,7 +77,7 @@ ProcessSupervisor.validateReceipt 检查同次 launch、activation、runtime/dat
 | Scripts/run-tests.sh 和 dsh-smoke selftest | run_logged 传播命令退出码。七个自测含原子写、锁竞争、事件总线及选取的服务夹具。 | 本机明确跳过需要完整 Xcode 的 XCTest。测试 ID、声明数量及 CI 配置均不表示某次作业通过。 |
 | BrokerFakeChildTests 与 Scripts/test-broker-writer-lock.py | 实际 helper、子进程、独立进程竞争和 OS 写锁可验证环境过滤、后代退出、共享根竞争。 | 测试子进程覆盖 OS 边界，真实 DSH 的认证与运行要看 live。 |
 | helper 在小线程池中的退出与接管 | GitHub 候选门禁在等待 helper 退出时超时，本地严格协作线程池可复现。修复将长时间 accept 放到 GCD 队列，helper 管道及控制 socket I/O 和客户端连接、命令、日志读取经 withBlockingIO 移出 Swift 协作执行器。客户端关闭时先 shutdown 以唤醒读者，随会话释放再关闭描述符。本地严格模式下写锁门禁和八项 helper 行为检查通过，覆盖后代退出、脱离与接管、日志重放、优雅停机及显式强停界限。[阻塞 I/O 实现](../Sources/DSHManagerCore/Ports/BlockingIO.swift) · [严格模式门禁](../Scripts/run-tests.sh) | 新客户端用例单独断言空闲日志订阅期间第二条控制连接能查询同一 launch，关闭后读任务返回。该用例与前述八项分开计数。[客户端回归](../Tests/DSHManagerRuntimeTests/ProcessHelperControlClientTests.swift) |
-| helper 日志积压与帧长 | ControlServer.streamLogs 保留 256 条的初始快照；若合并编码后超过单帧 64 KiB，则先确认订阅、逐条重放，随后按序号接入实时流。客户端与服务端的帧长都按负载字节数计，末尾换行另算。新增断言用 400 行突发输入检查环淘汰、256 条有序重放、末条标记，并检验恰满 64 KiB 的请求可读。[日志回归](../Tests/DSHManagerRuntimeTests/BrokerLogChannelTests.swift) · [协议边界](../Tests/DSHManagerRuntimeTests/BrokerProtocolTests.swift) | 环容量固定，长时间断连时只能重放尚未淘汰的日志。该修复改变传输边界，不扩大脱敏规则或日志保留范围。 |
+| helper 日志积压与帧长 | ControlServer.streamLogs 保留 256 条的初始快照；若合并编码后超过单帧 64 KiB，则先确认订阅、逐条重放，随后按序号接入实时流。客户端与服务端的帧长都按负载字节数计，末尾换行另算。夹具确认 helper 已脱离后才触发 400 行突发写入，每行超过一次 4 KiB 管道读取；写完标记出现后检查淘汰和 256 条有序重放，若末行标识尚未出现则按连续序号读取后续帧；协议测试另检验恰满 64 KiB 的请求。[日志回归](../Tests/DSHManagerRuntimeTests/BrokerLogChannelTests.swift) · [协议边界](../Tests/DSHManagerRuntimeTests/BrokerProtocolTests.swift) | 环容量固定，长时间断连时只能重放尚未淘汰的日志。该修复改变传输边界，不扩大脱敏规则或日志保留范围。 |
 | UpdateRollbackTests 与 RecoveryCoordinatorTests | 断言旧 activation、保留新数据、未完成切换意图阻止提交。桩可重复制造故障窗口。 | 健康探针与安装器替身不能验证真实 npm 或上游 Web 行为。 |
 | dsh-smoke update 与 live | update 合成发行并主动推进状态；live 使用真实包，核查 PID/端口/home，接管进程，写入数据标记来区分新旧世代。 | 各轮必须各看终态和断言，不能从失败轮次拼成功。live 绕开 App 服务路由，未操作维护页恢复与删除按钮。 |
 | AppCompositionRootTests、AppLifecycleTests、UISurfaceContractTests | 验证构图、事件归属、退出决策及状态标签。 | 空目录构图通过也可能把要求 smoke 的按钮连到不支持 smoke 的服务。离屏快照与文案断言不能验收实际键盘、VoiceOver 或窗口行为。 |
