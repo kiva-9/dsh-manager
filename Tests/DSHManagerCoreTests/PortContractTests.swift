@@ -123,7 +123,7 @@ private actor FakeInstanceStore: InstanceStoring {
     func snapshot() async throws -> [Instance] { [try Fixtures.instance()] }
     func instance(id: InstanceID) async throws -> Instance? { try Fixtures.instance() }
     func create(_ draft: InstanceDraft) async throws -> Instance { try Fixtures.instance() }
-    func apply(_ patch: InstancePatch, expectedRevision: Int) async throws -> Instance { try Fixtures.instance() }
+    func apply(_ patch: InstancePatch, to instanceID: InstanceID, expectedRevision: Int) async throws -> Instance { try Fixtures.instance() }
     func activate(_ activationID: ActivationID,
                   previousActivationID: ActivationID?,
                   instanceID: InstanceID,
