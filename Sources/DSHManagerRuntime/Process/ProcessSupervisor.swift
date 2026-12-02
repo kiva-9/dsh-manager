@@ -193,44 +193,43 @@ actor ProcessSupervisor {
             return
         }
         guard let record = try records.receipt(intent) else { throw ProcessSupervisorError.launchNotConfirmed }
-        if record.exit != nil {
-            try await assertWriterIsStopped(environment)
-            await detach()
-            try? await keychain.delete(descriptor(intent.launchID))
-            return
-        }
-        guard let version else { throw ProcessSupervisorError.identityMismatch }
-        guard let token = try await keychain.read(descriptor(intent.launchID)), token.count == 32 else {
-            throw ProcessSupervisorError.keychainFailure
-        }
-        if let current = attachment, current.record.launchID == intent.launchID,
-           !Self.tokensMatch(current.token, token) {
-            throw ProcessSupervisorError.identityMismatch
-        }
-        // The leader may have exited while children are draining. The verified
-        // helper still holds the writer lease and checks the entire group.
-        try validate(record, version: version, profile: environment.profile, pid: pid, allowExitedLeader: true)
-        do {
-            let response = try await command(.init(operation: .stop, reason: .userRequested),
-                                             record: record, token: token)
-            if let outcome = response.record?.stop?.outcomeCode,
-               outcome != "stopped" && response.record?.exit == nil {
-                throw ProcessSupervisorError.stopNotConfirmed
+        if record.exit == nil {
+            let requestFailure: (any Error)?
+            do {
+                guard let version else { throw ProcessSupervisorError.identityMismatch }
+                guard let token = try await keychain.read(descriptor(intent.launchID)), token.count == 32 else {
+                    throw ProcessSupervisorError.keychainFailure
+                }
+                if let current = attachment, current.record.launchID == intent.launchID,
+                   !Self.tokensMatch(current.token, token) {
+                    throw ProcessSupervisorError.identityMismatch
+                }
+                // The verified helper can signal residual children after the leader has exited.
+                try validate(record, version: version, profile: environment.profile, pid: pid, allowExitedLeader: true)
+                let response = try await command(.init(operation: .stop, reason: .userRequested),
+                                                 record: record, token: token)
+                if let outcome = response.record?.stop?.outcomeCode,
+                   outcome != "stopped" && response.record?.exit == nil {
+                    throw ProcessSupervisorError.stopNotConfirmed
+                }
+                requestFailure = nil
+            } catch {
+                requestFailure = error
             }
-        } catch {
-            guard try records.receipt(intent)?.exit != nil else { throw error }
-        }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
-        repeat {
-            if try records.receipt(intent)?.exit != nil {
-                try await assertWriterIsStopped(environment)
-                await detach()
-                try? await keychain.delete(descriptor(intent.launchID))
-                return
+
+            // A child or helper can disappear before the helper publishes its
+            // final receipt. Require durable evidence from this exact launch.
+            let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while try records.receipt(intent)?.exit == nil {
+                guard ContinuousClock.now < deadline else {
+                    throw requestFailure ?? ProcessSupervisorError.stopNotConfirmed
+                }
+                try await Task.sleep(for: .milliseconds(75))
             }
-            try await Task.sleep(for: .milliseconds(75))
-        } while ContinuousClock.now < deadline
-        throw ProcessSupervisorError.stopNotConfirmed
+        }
+        try await assertWriterIsStopped(environment)
+        await detach()
+        try? await keychain.delete(descriptor(intent.launchID))
     }
 
     func readyURL(for launch: ServiceLaunch, timeout: Duration) async throws -> ReadyURL {
