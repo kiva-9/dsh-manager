@@ -58,3 +58,12 @@
 ARM64 app、DMG 和 ZIP 在本机生成，采用 ad-hoc 签名。本次 GitHub Actions 配置保留了 PR、候选和带签名公证的发布流程；远端工作流运行、Developer ID 签名、Apple 公证和另一台干净 Mac 的 Gatekeeper 验收属于独立步骤。可在 GitHub 对该提交运行 Candidate 验证远端构建；生产环境取得签名与公证凭据后可按构建说明运行 Publish。
 
 已在安装目录使用独立 bundle 身份，从实际设置开关完成 macOS 登录项「未启用 → 已启用 → 未启用」，验证后清理临时 app 和对应状态。整机重登及重启后的图形会话启动需要单独的 macOS 登录会话复验。这里没有注销当前用户。
+
+## 最终安装包
+
+从干净源码提交 `f28fc90fc3b3bb663e91c3f0f8645f087f164005` 构建 2.0.0（build 5）。本机安装包位于 `build/2.0.0/`。已验证 app 和 helper 均为 ARM64，严格签名校验通过。DMG 校验后只读挂载，核对镜像内的 app、helper、Info.plist 与交付目录一致，再通过 LaunchServices 启动交付的 app，确认它在独立根创建了固定环境。
+
+工作流通过 actionlint 1.7.7 静态验证。候选脚本、release 构建和包校验在本地执行。
+
+- `DSHManager-2.0.0-arm64.dmg` 的 SHA-256 为 `f12377ba227a5ab1f633755d4ddee39a1e03c83f91ff9cdddfdc38955638e3bb`。
+- `DSHManager-2.0.0-arm64.zip` 的 SHA-256 为 `256b8f2d471f830e7d548ebe94b50b6411ebf983f097e2bd2bf2d58689c6c2b6`。
