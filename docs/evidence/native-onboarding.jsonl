@@ -1,0 +1,10 @@
+{"scope":"own shipping SwiftUI scene and menu, fresh local state","stage":"visible-manager-and-create-sheet","status":"PASS"}
+{"event":"resolved","from":"0.2.3-alpha.3","to":"0.2.2-rc.5"}
+{"event":"channel-race-passed"}
+{"event":"exact-version-retry-passed"}
+{"event":"node-ready","version":"26.14.0"}
+{"event":"created","instance":"A6FA7915-4E13-438D-A6D7-42178664BB02"}
+{"event":"ready","reviews":"2"}
+{"event":"activated","version":"0.2.2-rc.5"}
+{"event":"rolled-back","version":"0.2.3-alpha.3"}
+{"consentPanels":"2","entry":"production-app-view-model","event":"passed","keychain":"isolated-memory"}

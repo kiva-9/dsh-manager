@@ -1,0 +1,16 @@
+.DS_Store
+.build/
+build/
+artifacts/
+.stepcode/
+.impeccable/
+.swiftpm/
+*.xcuserstate
+DerivedData/
+.env
+.env.*
+*.p12
+*.mobileprovision
+*.keychain
+npm-debug.log*
+.local-state/

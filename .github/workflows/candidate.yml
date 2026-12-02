@@ -1,0 +1,57 @@
+name: Candidate
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Manager marketing version
+        default: "1.0.0"
+        required: true
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+
+permissions:
+  contents: read
+
+concurrency:
+  group: candidate-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  candidate:
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      MARKETING_VERSION: ${{ inputs.version || '1.0.0' }}
+      BUILD_NUMBER: ${{ github.run_number }}
+      GIT_COMMIT: ${{ github.sha }}
+      SOURCE_DIRTY: false
+      SIGNING_MODE: ad-hoc
+      NOTARIZATION_STATUS: not-attempted
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Assert Apple Silicon
+        run: test "$(uname -m)" = "arm64"
+      - name: Build and test
+        run: sh Scripts/run-tests.sh
+      - name: Assemble candidate app
+        run: sh Scripts/assemble-app.sh
+      - name: Package candidate
+        run: sh Scripts/package-release.sh
+      - name: Verify candidate
+        run: sh Scripts/verify-candidate.sh build/dist
+      - name: Upload candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: dsh-manager-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            build/dist/*
+            artifacts/acceptance/local-tests/*
+          retention-days: 30
+          if-no-files-found: error

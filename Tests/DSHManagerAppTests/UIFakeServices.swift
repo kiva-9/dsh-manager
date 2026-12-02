@@ -1,0 +1,1 @@
+../../Tools/ui-snapshot/Fakes.swift

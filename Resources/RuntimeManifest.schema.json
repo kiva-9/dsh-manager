@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "DSH Manager Runtime Manifest",
+  "type": "object",
+  "required": ["schemaVersion", "kind", "id", "instanceId", "createdAt", "manifestHash"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "kind": { "enum": ["runtime", "data", "activation"] },
+    "id": { "type": "string", "minLength": 1 },
+    "instanceId": { "type": "string", "minLength": 1 },
+    "createdAt": { "type": "string", "format": "date-time" },
+    "manifestHash": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+  },
+  "additionalProperties": true
+}
