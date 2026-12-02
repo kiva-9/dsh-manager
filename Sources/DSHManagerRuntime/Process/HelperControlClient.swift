@@ -96,10 +96,10 @@ public struct HelperControlClient: HelperControlConnecting {
                         token: Data,
                         requestID: UInt64) async throws -> any HelperControlSession {
         guard token.count == 32 else { throw HelperControlError.invalidCredential }
-        return try LiveHelperControlSession(socketPath: socketPath,
-                                            launchID: launchID,
-                                            token: token,
-                                            initialRequestID: requestID)
+        return try await withBlockingIO {
+            try LiveHelperControlSession(socketPath: socketPath, launchID: launchID,
+                                         token: token, initialRequestID: requestID)
+        }
     }
 }
 
@@ -204,14 +204,8 @@ private final class LiveHelperControlSession: HelperControlSession, @unchecked S
     }
 
     deinit {
-        lock.lock()
-        let shouldClose = !closed
-        closed = true
-        lock.unlock()
-        if shouldClose {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            _ = Darwin.close(fd)
-        }
+        // An in-flight reader keeps this session alive, so its fd cannot be reused.
+        _ = Darwin.close(fd)
     }
 
     func command(_ command: HelperControlCommand, requestID: UInt64) async throws -> HelperControlResponse {
@@ -244,7 +238,7 @@ private final class LiveHelperControlSession: HelperControlSession, @unchecked S
         }
         while true {
             try Task.checkCancellation()
-            let data = try Self.readLine(fd)
+            let data = try await withBlockingIO { [self] in try Self.readLine(fd) }
             let frame = try JSONDecoder().decode(HelperLogFrame.self, from: data)
             guard frame.type == "log", frame.protocolVersion == Self.protocolVersion else {
                 throw HelperControlError.invalidFrame
@@ -265,13 +259,12 @@ private final class LiveHelperControlSession: HelperControlSession, @unchecked S
         }
         closed = true
         Darwin.shutdown(fd, SHUT_RDWR)
-        _ = Darwin.close(fd)
         lock.unlock()
     }
 
     private func perform(_ command: HelperControlCommand, requestID: UInt64) async throws -> HelperControlResponse {
-        try requestLock.withLock {
-            try sendRequest(command, requestID: requestID)
+        try await withBlockingIO { [self] in
+            try requestLock.withLock { try sendRequest(command, requestID: requestID) }
         }
     }
 

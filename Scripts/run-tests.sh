@@ -16,6 +16,8 @@ run_logged() {
         return 0
     else
         result=$?
+        # SwiftPM can print hundreds of passing cases after the first failure.
+        awk '/error:|failed:|recorded an issue|Fatal error|Traceback/ && ++shown <= 60' "$log" >&2
         tail -n 60 "$log" >&2
         return "$result"
     fi
@@ -27,7 +29,7 @@ log_path="$EVIDENCE/build-and-selftest.log"
 run_logged "$log_path" swift build -c release --arch arm64 -Xswiftc -warnings-as-errors
 run_logged "$log_path" swift package describe
 run_logged "$log_path" .build/release/dsh-smoke selftest
-run_logged "$log_path" python3 Scripts/test-broker-writer-lock.py .build/release/DSHNodeHelper
+run_logged "$log_path" env LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 python3 Scripts/test-broker-writer-lock.py .build/release/DSHNodeHelper
 run_logged "$log_path" sh Scripts/render-ui-snapshots.sh
 
 if xcodebuild -version >/dev/null 2>&1; then

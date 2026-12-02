@@ -48,7 +48,7 @@ final class ControlServer: @unchecked Sendable {
         running = true
         lock.unlock()
         let fd = listenerFD
-        Task.detached { [self] in
+        DispatchQueue.global(qos: .utility).async { [self] in
             acceptLoop(fd)
         }
     }
@@ -97,7 +97,7 @@ final class ControlServer: @unchecked Sendable {
         var challengeExpiresAt = Self.challengeExpiry()
         var lastLine = Data()
         do {
-            try Self.send(ChallengeMessage(protocolVersion: BrokerProtocol.version,
+            try await Self.send(ChallengeMessage(protocolVersion: BrokerProtocol.version,
                                            challenge: challenge.value,
                                            expiresAt: challengeExpiresAt), fd: fd)
         } catch {
@@ -106,7 +106,7 @@ final class ControlServer: @unchecked Sendable {
 
         while true {
             do {
-                let line = try Self.readLine(fd: fd)
+                let line = try await withBlockingIO { try Self.readLine(fd: fd) }
                 lastLine = line
                 let request = try NDJSON.decode(AuthenticatedRequest.self, from: line)
                 guard request.type == "request" else { throw BrokerProtocolError.invalidFrame }
@@ -132,12 +132,12 @@ final class ControlServer: @unchecked Sendable {
 
                 var response = await handler(request)
                 response.lastRequestID = currentLastRequestID()
-                try Self.send(response, fd: fd)
+                try await Self.send(response, fd: fd)
                 if request.command.operation == .detach { return }
 
                 challenge = Self.newChallenge()
                 challengeExpiresAt = Self.challengeExpiry()
-                try Self.send(ChallengeMessage(protocolVersion: BrokerProtocol.version,
+                try await Self.send(ChallengeMessage(protocolVersion: BrokerProtocol.version,
                                                challenge: challenge.value,
                                                expiresAt: challengeExpiresAt), fd: fd)
             } catch ControlSocketError.eof {
@@ -151,7 +151,7 @@ final class ControlServer: @unchecked Sendable {
                                                         requestID: requestID,
                                                         code: Self.errorCode(for: error),
                                                         message: Self.safeMessage(for: error))
-                try? Self.send(response, fd: fd)
+                try? await Self.send(response, fd: fd)
                 return
             }
         }
@@ -207,15 +207,15 @@ final class ControlServer: @unchecked Sendable {
                                        initialLogs: snapshot.entries,
                                        lastLogSequence: snapshot.entries.last?.sequence ?? after)
         do {
-            try Self.send(response, fd: fd)
+            try await Self.send(response, fd: fd)
         } catch BrokerProtocolError.invalidFrame {
             // A full ring can exceed one frame. Replay the retained entries as
             // normal log frames, then continue with newer subscription events.
             response.initialLogs = []
             response.lastLogSequence = after
-            try Self.send(response, fd: fd)
+            try await Self.send(response, fd: fd)
             for entry in snapshot.entries {
-                try Self.send(LogFrame(protocolVersion: BrokerProtocol.version, entry: entry), fd: fd)
+                try await Self.send(LogFrame(protocolVersion: BrokerProtocol.version, entry: entry), fd: fd)
             }
         }
         let lastInitial = snapshot.entries.last?.sequence ?? after
@@ -229,7 +229,7 @@ final class ControlServer: @unchecked Sendable {
                 for await entry in stream {
                     if entry.sequence <= lastSent { continue }
                     do {
-                        try Self.send(LogFrame(protocolVersion: BrokerProtocol.version,
+                        try await Self.send(LogFrame(protocolVersion: BrokerProtocol.version,
                                                entry: entry), fd: fd)
                         lastSent = entry.sequence
                     } catch {
@@ -244,12 +244,13 @@ final class ControlServer: @unchecked Sendable {
     }
 
     private nonisolated func waitForSocketClose(_ fd: Int32) async {
-        while !Task.isCancelled {
-            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let result = poll(&descriptor, 1, 250)
-            if result > 0 {
-                var byte: UInt8 = 0
-                if recv(fd, &byte, 1, 0) <= 0 { return }
+        await withBlockingIO {
+            var byte: UInt8 = 0
+            while true {
+                let count = recv(fd, &byte, 1, 0)
+                if count > 0 { continue }
+                if count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) { continue }
+                return
             }
         }
     }
@@ -307,8 +308,12 @@ final class ControlServer: @unchecked Sendable {
         Date().addingTimeInterval(Double(BrokerProtocol.challengeLifetime.components.seconds))
     }
 
-    private static func send<T: Encodable>(_ value: T, fd: Int32) throws {
+    private static func send<T: Encodable>(_ value: T, fd: Int32) async throws {
         let data = try NDJSON.encode(value)
+        try await withBlockingIO { try writeFrame(data, fd: fd) }
+    }
+
+    private static func writeFrame(_ data: Data, fd: Int32) throws {
         var offset = 0
         while offset < data.count {
             let count = data.withUnsafeBytes { pointer in

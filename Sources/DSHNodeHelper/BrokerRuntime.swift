@@ -131,8 +131,10 @@ actor BrokerRuntime {
         guard let bootID = ProcessIdentity.currentBootID() else {
             throw BrokerConfigurationError.bootIDUnavailable
         }
-        let token = try Self.readBootstrapToken(fd: configuration.bootstrapFD)
-        _ = close(configuration.bootstrapFD)
+        let token = try await withBlockingIO {
+            defer { _ = close(configuration.bootstrapFD) }
+            return try Self.readBootstrapToken(fd: configuration.bootstrapFD)
+        }
         guard token.count == 32 else { throw BrokerConfigurationError.bootstrapCredentialInvalid }
         do {
             writerLease = try await SharedRootLockRegistry(managerRoot: configuration.managerRoot).acquire(
@@ -162,11 +164,10 @@ actor BrokerRuntime {
         environment["DSH_HOME"] = configuration.dshHome.rawValue
         environment["DSH_AGENTS_HOME"] = configuration.agentsHome.rawValue
         environment["DSH_PROFILE"] = configuration.profile
-        let child = try ChildLauncher.launch(ChildLaunchSpec(executable: configuration.nodePath,
-                                                             arguments: arguments,
-                                                             environment: environment,
-                                                             workingDirectory: configuration.dshHome,
-                                                             logChannel: logChannel))
+        let spec = ChildLaunchSpec(executable: configuration.nodePath, arguments: arguments,
+                                   environment: environment, workingDirectory: configuration.dshHome,
+                                   logChannel: logChannel)
+        let child = try await withBlockingIO { try ChildLauncher.launch(spec) }
         guard let identity = child.identity else {
             throw BrokerConfigurationError.childIdentityUnavailable
         }

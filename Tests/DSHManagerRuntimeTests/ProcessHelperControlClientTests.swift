@@ -29,6 +29,27 @@ final class ProcessHelperControlClientTests: XCTestCase {
         XCTAssertNotEqual(childPID, 0)
     }
 
+    func testIdleLogSubscriptionAllowsASecondControlSession() async throws {
+        let fixture = try BrokerFixture()
+        let path = try XCTUnwrap(AbsolutePath(fixture.socketURL.path))
+        let launch = LaunchID(fixture.launchID)
+        let client = HelperControlClient()
+        let logs = try await client.connect(socketPath: path, launchID: launch, token: fixture.token, requestID: 1)
+        let received = expectation(description: "subscription received the child's startup output")
+        received.assertForOverFulfill = false
+        let reader = Task {
+            try await logs.logs(after: 0, requestID: 1) { _ in received.fulfill() }
+        }
+        defer { Task { await logs.close() } }
+        await fulfillment(of: [received], timeout: 5)
+        let control = try await client.connect(socketPath: path, launchID: launch, token: fixture.token, requestID: 2)
+        let response = try await control.command(.init(operation: .status), requestID: 2)
+        XCTAssertEqual(response.record?.launchID, launch)
+        await control.close()
+        await logs.close()
+        _ = await reader.result
+    }
+
     func testInvalidCredentialAndCommandFailClosed() async throws {
         let fixture = try BrokerFixture()
         let socketPath = try XCTUnwrap(AbsolutePath(fixture.socketURL.path))

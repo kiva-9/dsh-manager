@@ -147,19 +147,21 @@ enum ChildLauncher {
     }
 
     private static func startReader(fd: Int32, source: LogSource, channel: LogChannel) {
-        Task.detached {
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = read(fd, &buffer, buffer.count)
-                if count > 0 {
-                    let text = String(decoding: buffer.prefix(count), as: UTF8.self)
-                    await channel.append(text: text, source: source)
-                    continue
-                }
-                if count < 0 && errno == EINTR { continue }
-                break
+        Task {
+            defer { _ = close(fd) }
+            while let text = await withBlockingIO({ readLogChunk(fd) }) {
+                await channel.append(text: text, source: source)
             }
-            _ = close(fd)
+        }
+    }
+
+    private static func readLogChunk(_ fd: Int32) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 4096)
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count > 0 { return String(decoding: buffer.prefix(count), as: UTF8.self) }
+            if count < 0 && errno == EINTR { continue }
+            return nil
         }
     }
 
