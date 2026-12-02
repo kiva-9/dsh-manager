@@ -3,7 +3,7 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 DIST=${1:-"$ROOT/build/dist"}
-VERSION=${MARKETING_VERSION:-1.0.0}
+VERSION=${MARKETING_VERSION:-2.0.0}
 DMG="DSHManager-$VERSION-arm64.dmg"
 ZIP="DSHManager-$VERSION-arm64.zip"
 

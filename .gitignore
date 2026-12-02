@@ -14,3 +14,4 @@ DerivedData/
 *.keychain
 npm-debug.log*
 .local-state/
+.codex-attachments/

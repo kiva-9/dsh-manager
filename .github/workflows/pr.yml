@@ -17,6 +17,10 @@ jobs:
   build:
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      GIT_COMMIT: ${{ github.sha }}
+      BUILD_NUMBER: ${{ github.run_number }}
+      SOURCE_DIRTY: false
     steps:
       - name: Checkout
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -24,12 +28,16 @@ jobs:
           persist-credentials: false
       - name: Assert Apple Silicon
         run: test "$(uname -m)" = "arm64"
+      - name: Report Xcode toolchain
+        run: xcodebuild -version && swift --version
       - name: Build and test
         run: sh Scripts/run-tests.sh
       - name: Assemble app
         run: sh Scripts/assemble-app.sh
       - name: Package test DMG
         run: sh Scripts/package-release.sh
+      - name: Verify release checksums and provenance
+        run: sh Scripts/verify-candidate.sh build/dist
       - name: Upload test artifacts
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:

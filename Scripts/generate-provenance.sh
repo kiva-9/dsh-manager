@@ -15,7 +15,7 @@ cat > "$DIST/provenance.json" <<EOF
 {
   "schemaVersion": 1,
   "product": "DSH Manager",
-  "version": "${MARKETING_VERSION:-1.0.0}",
+  "version": "${MARKETING_VERSION:-2.0.0}",
   "sourceCommit": "${GIT_COMMIT:-unknown}",
   "workflowRun": "${GITHUB_RUN_ID:-local}",
   "workflowAttempt": "${GITHUB_RUN_ATTEMPT:-1}",

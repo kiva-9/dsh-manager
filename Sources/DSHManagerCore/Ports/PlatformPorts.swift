@@ -21,20 +21,3 @@ public protocol LaunchAtLoginManaging: Sendable {
     func register() async throws -> LaunchAtLoginStatus
     func unregister() async throws
 }
-
-public protocol TaskActivityProbe: Sendable {
-    func evidence(for instanceID: InstanceID) async -> TaskEvidence
-}
-
-@MainActor
-public protocol NotificationCenter: AnyObject {
-    func requestAuthorization() async throws -> Bool
-    func notify(_ notification: ManagerNotification) async
-    func removeDeliveredNotifications(instanceID: InstanceID?) async
-}
-
-public typealias ManagerNotificationCenter = NotificationCenter
-
-public protocol DiagnosticExporting: Sendable {
-    func export(_ request: DiagnosticExportRequest) async throws -> DiagnosticExportReport
-}

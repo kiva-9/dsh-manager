@@ -20,21 +20,19 @@ def run(helper, root):
     processes = []
     homes = set()
 
-    def spawn(name, configured, actual, parent_exits=False):
-        launch = uuid.uuid4().hex
+    def spawn(profile, home, agents, parent_exits=False):
+        launch = str(uuid.uuid4())
         socket = root / (launch + ".sock")
-        configured.mkdir(parents=True, exist_ok=True)
-        actual.mkdir(parents=True, exist_ok=True)
-        homes.add(actual)
+        home.mkdir(parents=True, exist_ok=True)
+        agents.mkdir(parents=True, exist_ok=True)
+        homes.add(home)
         reader, writer = os.pipe()
         try:
             args = [helper, "--manager-root", root, "--socket", socket,
                     "--record", root / (launch + ".json"), "--bootstrap-fd", str(reader),
-                    "--launch-id", launch, "--instance-id", name, "--activation-id", launch,
-                    "--runtime-generation-id", launch, "--data-generation-id", launch,
-                    "--node", "/bin/sh", "--dsh-cli", child, "--profile", name,
-                    "--configured-dsh-home", configured, "--configured-agents-home", configured / "agents",
-                    "--dsh-home", actual, "--agents-home", actual / "agents", "--host", "127.0.0.1", "--port", "0"]
+                    "--launch-id", launch, "--version-id", "1.0.0",
+                    "--node", "/bin/sh", "--dsh-cli", child, "--profile", profile,
+                    "--dsh-home", home, "--agents-home", agents, "--port", "0"]
             if parent_exits:
                 # End the spawning process before releasing the bootstrap credential. The broker
                 # cannot launch its child or publish the receipt until after the parent is gone.
@@ -63,31 +61,30 @@ def run(helper, root):
             return None
         return proc
 
-    configured = root / "configured"
-    first, second = root / "data-1", root / "data-2"
+    home, agents = root / "dsh-home", root / "agents-home"
+    other_home, other_agents = root / "other-home", root / "other-agents"
     try:
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
-            attempts = [pool.submit(spawn, "alpha", configured, home) for home in (first, second)]
+            attempts = [pool.submit(spawn, profile, home, agents) for profile in ("web", "alternate")]
             results = [attempt.result() for attempt in attempts]
-        if sum(p is not None for p in results) != 1:
+        winners = [proc for proc in results if proc is not None]
+        if len(winners) != 1:
             raise RuntimeError("Concurrent launches did not elect exactly one writer")
-        winner = 0 if results[0] is not None else 1
-        active_home = (first, second)[winner]
-        # A different instance and profile cannot claim an overlapping root via an alias.
-        alias = root / "configured-alias"
-        alias.symlink_to(configured, target_is_directory=True)
-        if spawn("nested", alias / "nested", root / "data-nested") is not None:
+        # Aliases and nested roots still overlap the fixed home.
+        alias = root / "alias"
+        alias.symlink_to(home, target_is_directory=True)
+        if spawn("nested", alias / "nested", root / "nested-agents") is not None:
             raise RuntimeError("A nested root acquired a conflicting lease")
-        if spawn("other", root / "other", root / "data-other") is None:
+        if spawn("other", other_home, other_agents) is None:
             raise RuntimeError("Independent roots blocked each other")
-        (active_home / "hold-descendant").touch()
-        (active_home / "done").touch()
+        (home / "hold-descendant").touch()
+        (home / "done").touch()
         deadline = time.monotonic() + 5
-        while not (active_home / "leader-exiting").exists() and time.monotonic() < deadline:
+        while not (home / "leader-exiting").exists() and time.monotonic() < deadline:
             time.sleep(0.02)
-        if not (active_home / "leader-exiting").exists():
+        if not (home / "leader-exiting").exists():
             raise RuntimeError("Fixture leader did not exit")
-        leader_pid = int((active_home / "starts").read_text().strip())
+        leader_pid = int((home / "starts").read_text().strip())
         while time.monotonic() < deadline:
             try:
                 os.kill(leader_pid, 0)
@@ -96,25 +93,29 @@ def run(helper, root):
             time.sleep(0.02)
         else:
             raise RuntimeError("Fixture leader was not reaped")
-        if spawn("alpha", configured, (first, second)[1 - winner]) is not None:
+        if spawn("web", home, agents) is not None:
             raise RuntimeError("A surviving descendant lost the writer lease")
-        (active_home / "drain").touch()
-        if results[winner].wait(timeout=10) != 0:
+        (home / "drain").touch()
+        if winners[0].wait(timeout=10) != 0:
             raise RuntimeError("The first broker did not exit cleanly")
-        if spawn("alpha", configured, (first, second)[1 - winner]) is None:
+        for name in ("hold-descendant", "done"):
+            (home / name).unlink()
+        if spawn("web", home, agents) is None:
             raise RuntimeError("Writer lease survived broker exit")
-        for home in (first, second, root / "data-other"):
+        for data_home, count in ((home, 2), (other_home, 1)):
             deadline = time.monotonic() + 5
-            while not (home / "starts").exists() and time.monotonic() < deadline:
+            started = data_home / "starts"
+            while time.monotonic() < deadline and (
+                    not started.exists() or len(started.read_text().splitlines()) < count):
                 time.sleep(0.02)
-            if len((home / "starts").read_text().splitlines()) != 1:
+            if len(started.read_text().splitlines()) != count:
                 raise RuntimeError("An extra fixture writer was spawned")
-        if (root / "data-nested" / "starts").exists():
+        if (alias / "nested" / "starts").exists():
             raise RuntimeError("Rejected root spawned a child")
 
-        orphan_home, orphan_config = root / "orphan-data", root / "orphan-config"
-        orphan_socket = spawn("orphan", orphan_config, orphan_home, parent_exits=True)
-        if spawn("orphan", orphan_config, root / "orphan-second") is not None:
+        orphan_home, orphan_agents = root / "orphan-home", root / "orphan-agents"
+        orphan_socket = spawn("orphan", orphan_home, orphan_agents, parent_exits=True)
+        if spawn("orphan", orphan_home, orphan_agents) is not None:
             raise RuntimeError("Manager exit before receipt permitted a second writer")
         (orphan_home / "done").touch()
         deadline = time.monotonic() + 5

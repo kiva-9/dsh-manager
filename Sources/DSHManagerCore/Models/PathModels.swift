@@ -10,9 +10,15 @@ public struct AbsolutePath: Sendable, Codable, Hashable, Comparable, CustomStrin
 
     public init?(validating path: String) {
         guard path.hasPrefix("/"), !path.contains("\0"), !path.contains("\n"), !path.contains("\r") else { return nil }
-        let normalized = URL(fileURLWithPath: path, isDirectory: path.hasSuffix("/")).standardizedFileURL.path
-        let withoutTrailingSlash = normalized == "/" || !normalized.hasSuffix("/") ? normalized : String(normalized.dropLast())
-        self.init(normalized: withoutTrailingSlash)
+        var components: [Substring] = []
+        for component in path.split(separator: "/") {
+            switch component {
+            case ".": continue
+            case "..": if !components.isEmpty { components.removeLast() }
+            default: components.append(component)
+            }
+        }
+        self.init(normalized: "/" + components.joined(separator: "/"))
     }
 
     public init?(_ path: String) {

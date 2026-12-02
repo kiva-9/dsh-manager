@@ -28,6 +28,9 @@ final class BrokerLogChannelTests: XCTestCase {
         XCTAssertEqual(response.logCapacity, 256)
         XCTAssertGreaterThan(response.droppedLogCount ?? 0, 0)
         XCTAssertTrue(try XCTUnwrap(response.initialLogs).isEmpty, "Oversized snapshots must use bounded log frames")
+        let readiness = try fixture.readLogFrame(fd).entry
+        XCTAssertTrue(readiness.text.hasPrefix("dsh web: http://127.0.0.1:3080/"))
+        XCTAssertLessThanOrEqual(readiness.sequence, response.droppedLogCount ?? 0)
         let entries = try (0..<256).map { _ in try fixture.readLogFrame(fd).entry }
         XCTAssertEqual(entries.count, 256)
         XCTAssertGreaterThan(entries.first?.sequence ?? 0, 1)

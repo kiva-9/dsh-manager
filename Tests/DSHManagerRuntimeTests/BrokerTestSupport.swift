@@ -74,11 +74,8 @@ struct BrokerWireExit: Decodable {
 struct BrokerWireRecord: Decodable {
     var schemaVersion: Int
     var protocolVersion: Int
-    var instanceID: String
     var launchID: String
-    var activationID: String
-    var runtimeGenerationID: String
-    var dataGenerationID: String
+    var versionID: String
     var bootID: String
     var supervisor: BrokerWireIdentity?
     var child: BrokerWireIdentity
@@ -86,7 +83,6 @@ struct BrokerWireRecord: Decodable {
     var profile: String
     var requestedPort: UInt16?
     var controlSocketPath: String
-    var tokenKeychainRef: String?
     var createdAt: Date
     var lastValidatedAt: Date
     var detachedAt: Date?
@@ -176,24 +172,17 @@ final class BrokerFixture {
         }
         let arguments = [helperURL.path,
                          "--manager-root", rootURL.path,
-                         "--configured-dsh-home", rootURL.path,
-                         "--configured-agents-home", rootURL.path,
                          "--socket", socketURL.path,
                          "--record", recordURL.path,
                          "--bootstrap-fd", String(bootstrapPipe[0]),
                          "--launch-id", launchID,
-                         "--instance-id", "instance-test",
-                         "--activation-id", "activation-test",
-                         "--runtime-generation-id", "runtime-test",
-                         "--data-generation-id", "data-test",
+                         "--version-id", "1.0.0",
                          "--node", fakeChildURL.path,
                          "--dsh-cli", fakeChildURL.path,
                          "--dsh-home", rootURL.path,
                          "--agents-home", rootURL.path,
                          "--profile", "test-profile",
-                         "--host", "127.0.0.1",
-                         "--port", "0",
-                         "--no-open"]
+                         "--port", "0"]
         var environment = ProcessInfo.processInfo.environment
         environment["NODE_OPTIONS"] = "secret-canary"
         environment["DYLD_TEST"] = "secret-canary"
@@ -289,7 +278,7 @@ final class BrokerFixture {
                      reason: String? = nil,
                      expectedLaunchID: String? = nil,
                      afterSequence: UInt64? = nil,
-                     protocolVersion: Int = 1,
+                     protocolVersion: Int = 2,
                      requestID: UInt64? = nil,
                      invalidMAC: Bool = false,
                      paddedPayloadBytes: Int = 0) throws -> BrokerWireResponse {
@@ -500,6 +489,7 @@ final class BrokerFixture {
         printf("canaryfd=%d\\n", fcntl(\(canaryFD), F_GETFD) != -1 ? 1 : 0);
         """
         if mode == .burst {
+            body += "puts(\"dsh web: http://127.0.0.1:3080/?token=fixture\"); fflush(stdout);\n"
             let start = root.appendingPathComponent("start-burst").path
             body += "while (access(\"\(start)\", F_OK) != 0) usleep(5000);\n"
             // One write exceeds the helper's 4096-byte pipe read, regardless of timer coalescing.

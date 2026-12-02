@@ -29,25 +29,29 @@ public actor SMAppServiceManager: LaunchAtLoginManaging {
         case unregister
     }
 
+    private let enabled: Bool
     private let statusProvider: @Sendable () -> SMAppService.Status
     private let registerAction: @Sendable () throws -> Void
     private let unregisterAction: @Sendable () throws -> Void
 
     public init(
+        enabled: Bool = true,
         statusProvider: @escaping @Sendable () -> SMAppService.Status = { SMAppService.mainApp.status },
         registerAction: @escaping @Sendable () throws -> Void = { try SMAppService.mainApp.register() },
         unregisterAction: @escaping @Sendable () throws -> Void = { try SMAppService.mainApp.unregister() }
     ) {
+        self.enabled = enabled
         self.statusProvider = statusProvider
         self.registerAction = registerAction
         self.unregisterAction = unregisterAction
     }
 
     public func currentStatus() async -> LaunchAtLoginStatus {
-        Self.map(statusProvider())
+        enabled ? Self.map(statusProvider()) : .unsupported
     }
 
     public func register() async throws -> LaunchAtLoginStatus {
+        guard enabled else { return .unsupported }
         do {
             try registerAction()
         } catch {
@@ -57,6 +61,7 @@ public actor SMAppServiceManager: LaunchAtLoginManaging {
     }
 
     public func unregister() async throws {
+        guard enabled else { return }
         let status = statusProvider()
         if status == .notRegistered || status == .notFound { return }
         do {
@@ -70,8 +75,8 @@ public actor SMAppServiceManager: LaunchAtLoginManaging {
         switch status {
         case .enabled: return .enabled
         case .requiresApproval: return .requiresApproval
-        case .notRegistered: return .disabled
-        case .notFound: return .unsupported
+        // macOS can report .notFound before a packaged application is first registered.
+        case .notRegistered, .notFound: return .disabled
         @unknown default: return .unsupported
         }
     }

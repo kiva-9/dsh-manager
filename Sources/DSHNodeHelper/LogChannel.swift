@@ -19,6 +19,7 @@ struct LogSnapshot: Sendable, Hashable {
 actor LogChannel {
     private let capacity: Int
     private var entries: [LogEntry] = []
+    private var readiness: [LogEntry] = []
     private var nextSequence: UInt64 = 1
     private var droppedCount: UInt64 = 0
     private var subscribers: [UUID: AsyncStream<LogEntry>.Continuation] = [:]
@@ -40,6 +41,11 @@ actor LogChannel {
         entry.sequence = nextSequence
         entry.redactionVersion = 0
         nextSequence &+= 1
+        if entry.source == .stdout, readiness.count < 2,
+           entry.text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("dsh web: http"),
+           !readiness.contains(where: { $0.text == entry.text }) {
+            readiness.append(entry)
+        }
         if entries.count == capacity {
             entries.removeFirst()
             droppedCount &+= 1
@@ -51,7 +57,9 @@ actor LogChannel {
     }
 
     func snapshot(after sequence: UInt64 = 0) -> LogSnapshot {
-        LogSnapshot(entries: entries.filter { $0.sequence > sequence },
+        let firstRetained = entries.first?.sequence ?? nextSequence
+        let startup = readiness.filter { $0.sequence > sequence && $0.sequence < firstRetained }
+        return LogSnapshot(entries: startup + entries.filter { $0.sequence > sequence },
                     nextSequence: nextSequence,
                     droppedCount: droppedCount,
                     capacity: capacity)
@@ -62,7 +70,7 @@ actor LogChannel {
         let stream = AsyncStream<LogEntry>(bufferingPolicy: .bufferingNewest(256)) { continuation in
             subscribers[id] = continuation
         }
-        for entry in entries where entry.sequence > sequence {
+        for entry in snapshot(after: sequence).entries {
             subscribers[id]?.yield(entry)
         }
         return (id, stream)

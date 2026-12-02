@@ -31,7 +31,7 @@ final class PlatformSMAppServiceManagerTests: XCTestCase {
         XCTAssertEqual(SMAppServiceManager.map(.enabled), .enabled)
         XCTAssertEqual(SMAppServiceManager.map(.requiresApproval), .requiresApproval)
         XCTAssertEqual(SMAppServiceManager.map(.notRegistered), .disabled)
-        XCTAssertEqual(SMAppServiceManager.map(.notFound), .unsupported)
+        XCTAssertEqual(SMAppServiceManager.map(.notFound), .disabled)
     }
 
     func testRegisterReturnsApprovalRequiredWhenSystemRequiresApproval() async throws {
@@ -59,6 +59,18 @@ final class PlatformSMAppServiceManagerTests: XCTestCase {
         try await manager.unregister()
 
         XCTAssertFalse(didUnregister.value)
+    }
+
+    func testIsolatedModeDoesNotRegisterLoginItems() async throws {
+        let didRegister = PlatformLockedBox(false)
+        let manager = SMAppServiceManager(enabled: false,
+                                          statusProvider: { .notFound },
+                                          registerAction: { didRegister.value = true })
+        let initial = await manager.currentStatus()
+        let result = try await manager.register()
+        XCTAssertEqual(initial, .unsupported)
+        XCTAssertEqual(result, .unsupported)
+        XCTAssertFalse(didRegister.value)
     }
 
     func testRegistrationErrorDoesNotExposeUnderlyingSecretDescription() async {

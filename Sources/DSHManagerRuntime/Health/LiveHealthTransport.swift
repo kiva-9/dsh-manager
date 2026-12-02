@@ -49,30 +49,3 @@ private final class RejectRedirects: NSObject, URLSessionTaskDelegate, @unchecke
         completionHandler(nil)
     }
 }
-
-struct LiveAPIHealthProbe: APIHealthProbing {
-    let transport: any HealthRequestPerforming
-
-    func probe(ready: ReadyURL) async -> APICapability {
-        var components = URLComponents(url: ready.cleanURL, resolvingAgainstBaseURL: false)
-        components?.path = "/connect"
-        components?.queryItems = [URLQueryItem(name: "token", value: ready.startupToken),
-                                  URLQueryItem(name: "interactions", value: "none")]
-        guard let url = components?.url else { return .unavailable(reason: "api_url_invalid") }
-        var request = URLRequest(url: url,
-                                 cachePolicy: .reloadIgnoringLocalCacheData,
-                                 timeoutInterval: 2)
-        request.httpMethod = "GET"
-        request.setValue("no-store", forHTTPHeaderField: "Cache-Control")
-        do {
-            let response = try await transport.perform(request)
-            guard response.statusCode == 302,
-                  HealthProbe.hasValidSignedCookie(response.header("Set-Cookie")) else {
-                return .unavailable(reason: "api_handshake_failed")
-            }
-            return .available
-        } catch {
-            return .unavailable(reason: "api_handshake_failed")
-        }
-    }
-}

@@ -1,358 +1,440 @@
 import DSHManagerCore
+import DSHManagerPlatform
 import DSHManagerRuntime
+import DSHManagerStorage
+import DSHManagerUI
 import Foundation
 import Observation
 
-public protocol AppModelServicing: Sendable {
-    func snapshot() async throws -> AppSnapshot
-    func start(instanceID: InstanceID) async throws
-    func stop(instanceID: InstanceID, policy: StopPolicy) async throws
-    func restart(instanceID: InstanceID) async throws
-    func openWeb(instanceID: InstanceID) async throws
-    func recover() async throws -> [RecoveryReport]
-    func runningInstanceIDs() async throws -> [InstanceID]
-    func detachAll() async
-    func processEvent(_ event: DSHManagerRuntime.ProcessEvent) async
-    func exportDiagnostics(instanceID: InstanceID?) async throws -> DiagnosticExportReport
-    func checkUpdates() async throws
-}
-
-public extension AppModelServicing {
-    func processEvent(_ event: DSHManagerRuntime.ProcessEvent) async {}
-    func checkUpdates() async throws {}
-}
-
-public struct AppSnapshot: Sendable, Hashable {
-    public struct Row: Sendable, Hashable, Identifiable {
-        public let instance: Instance
-        public let state: DisplayState
-        public let observedAt: Date
-        public let uptime: Duration?
-        public let exactVersion: String?
-        public let taskEvidence: TaskEvidence
-        public var id: InstanceID { instance.id }
-    }
-    public let rows: [Row]
-    public let observedAt: Date
-    public let hasError: Bool
-    public let errorSummary: String?
-}
-
-@MainActor
-public final class LiveAppModelServices: AppModelServicing {
-    let root: CompositionRoot
-    private var exits: [InstanceID: ProcessExit] = [:]
-    private var displayVersions: [ActivationID: String] = [:]
-    private var launchedHandles: [InstanceID: ProcessHandle] = [:]
-    public init(root: CompositionRoot) { self.root = root }
-
-    public func processEvent(_ event: DSHManagerRuntime.ProcessEvent) async {
-        switch event {
-        case .launched(let handle):
-            launchedHandles[handle.instanceID] = handle
-            exits[handle.instanceID] = nil
-        case .exited(let instanceID, let launchID, let exit):
-            guard launchedHandles[instanceID]?.launchID == launchID else { return }
-            exits[instanceID] = exit
-            launchedHandles[instanceID] = nil
-        case .detached(let id):
-            launchedHandles[id] = nil
-        default: break
-        }
-    }
-
-    public func snapshot() async throws -> AppSnapshot {
-        let instances = try await root.instances.snapshot()
-        let now = Date()
-        let reader = LiveInstanceStateReader(root: root)
-        let phases = try await reader.updatePhases()
-        let currentActivations = Set(instances.compactMap(\.currentActivationID))
-        displayVersions = displayVersions.filter { currentActivations.contains($0.key) }
-        var rows: [AppSnapshot.Row] = []
-        for instance in instances {
-            let handle = await observedHandle(for: instance.id)
-            let metrics = await root.supervisor.metrics(for: instance.id)
-            let projection = await reader.projection(for: instance, handle: handle, lastExit: exits[instance.id],
-                                                     phase: phases[instance.id] ?? .idle, at: now)
-            let state = DisplayStateProjection.project(projection, now: now)
-            let exactVersion: String?
-            if let activationID = instance.currentActivationID, let cached = displayVersions[activationID] {
-                exactVersion = cached
-            } else if let activationID = instance.currentActivationID,
-                      let activation = try? await root.generations.activation(id: activationID),
-                      let runtime = try? await root.generations.runtime(id: activation.runtimeGenerationID) {
-                let version = runtime.release.prepared.candidate.version.description
-                displayVersions[activationID] = version
-                exactVersion = version
-            } else { exactVersion = nil }
-            rows.append(AppSnapshot.Row(instance: instance, state: state, observedAt: now,
-                                        uptime: metrics?.uptime, exactVersion: exactVersion,
-                                        taskEvidence: .unsupported(observedAt: now)))
-        }
-        return AppSnapshot(rows: rows, observedAt: now, hasError: false, errorSummary: nil)
-    }
-
-    public func start(instanceID: InstanceID) async throws {
-        let instance = try await instance(instanceID)
-        guard let activationID = instance.currentActivationID else {
-            throw WebError(code: "instance.activation_missing", message: "The instance has no installed activation.",
-                           diagnosticContext: .empty, isRetryable: false,
-                           userImpact: "The instance was not started.", recoveryActions: [.manualRecovery])
-        }
-        let activation = try await root.generations.activation(id: activationID)
-        _ = try await root.supervisor.start(instance: instance, activation: activation, options: launchOptions(instance))
-    }
-
-    public func stop(instanceID: InstanceID, policy: StopPolicy) async throws {
-        _ = try await root.supervisor.stop(instanceID: instanceID, policy: policy)
-    }
-
-    public func restart(instanceID: InstanceID) async throws {
-        let instance = try await instance(instanceID)
-        guard let activationID = instance.currentActivationID else {
-            throw WebError(code: "instance.activation_missing", message: "The instance has no installed activation.",
-                           diagnosticContext: .empty, isRetryable: false,
-                           userImpact: "The instance was not restarted.", recoveryActions: [.manualRecovery])
-        }
-        let activation = try await root.generations.activation(id: activationID)
-        _ = try await root.supervisor.restart(instance: instance, activation: activation, options: launchOptions(instance))
-    }
-
-    public func openWeb(instanceID: InstanceID) async throws {
-        _ = try await instance(instanceID)
-        guard let handle = await root.supervisor.handle(for: instanceID) else {
-            throw WebError(code: "web.instance_stopped", message: "Start the instance before opening Web.",
-                           diagnosticContext: .empty, isRetryable: false,
-                           userImpact: "No Web window was opened.", recoveryActions: [.retry])
-        }
-        try await root.startupEvidence.openWeb(for: handle, health: root.health, using: root.webOpening)
-    }
-
-    public func recover() async throws -> [RecoveryReport] {
-        let reports = try await root.updates.recoverInterruptedTransactions()
-        await root.autoStart.preserveStoppedAfterRecovery(reports.compactMap(\.preservedStoppedInstanceID))
-        guard !reports.contains(where: { $0.outcome == .recoveryRequired }) else { return reports }
-        _ = try await root.autoStart.restore()
-        return reports
-    }
-    public func runningInstanceIDs() async throws -> [InstanceID] {
-        let instances = try await root.instances.snapshot()
-        var result: [InstanceID] = []
-        for instance in instances {
-            if await observedHandle(for: instance.id) != nil { result.append(instance.id); continue }
-            switch try await root.launchRecords.unattachedLiveness(instanceID: instance.id) {
-            case .exited, .stopped: continue
-            default: result.append(instance.id)
-            }
-        }
-        return result
-    }
-    private func observedHandle(for id: InstanceID) async -> ProcessHandle? {
-        if let handle = await root.supervisor.handle(for: id) { return handle }
-        return try? await root.supervisor.adopt(instanceID: id)
-    }
-    public func detachAll() async {
-        let instances = (try? await root.instances.snapshot()) ?? []
-        for instance in instances { await root.supervisor.detach(instanceID: instance.id) }
-    }
-    public func exportDiagnostics(instanceID: InstanceID?) async throws -> DiagnosticExportReport {
-        try await root.diagnostics.export(DiagnosticExportRequest(instanceID: instanceID))
-    }
-    public func checkUpdates() async throws {
-        let instances = try await root.instances.snapshot()
-        for instance in instances {
-            _ = try await root.updates.check(instanceID: instance.id, channel: instance.desiredChannel, forceRefresh: true)
-        }
-    }
-    private func instance(_ id: InstanceID) async throws -> Instance {
-        guard let value = try await root.instances.instance(id: id) else {
-            throw WebError(code: "instance.missing", message: "The instance no longer exists.",
-                           diagnosticContext: .empty, isRetryable: false,
-                           userImpact: "The action was not performed.", recoveryActions: [.retry])
-        }
-        return value
-    }
-    private func launchOptions(_ instance: Instance) -> LaunchOptions {
-        let port: UInt16? = if case .fixed(let value) = instance.portPolicy { value } else { nil }
-        return LaunchOptions(requestedPort: port, noOpen: true)
-    }
-}
-
 @MainActor
 @Observable
-public final class AppModel {
-    public private(set) var snapshot = AppSnapshot(rows: [], observedAt: .distantPast, hasError: false, errorSummary: nil)
-    public private(set) var isLoading = true
-    public private(set) var recoveryCompleted = false
-    public private(set) var recoveryReports: [RecoveryReport] = []
-    public private(set) var isRecovering = false
-    public private(set) var busyInstanceIDs: Set<InstanceID> = []
-    public private(set) var lastActionMessage: String?
-    private var services: any AppModelServicing
-    private var bootstrap: RecoveryBootstrap
-    private var processTask: Task<Void, Never>?
-    private var logTask: Task<Void, Never>?
-    private var refreshTask: Task<Void, Never>?
-    private var lastProcessSequence: UInt64 = 0
-    private var lastLogSequence: UInt64 = 0
+final class AppModel {
+    private var graph: CompositionRoot?
+    private(set) var snapshot: DSHRuntimeSnapshot?
+    private(set) var activity: String?
+    private(set) var notice: String?
+    private(set) var logs: [LogEvent] = []
+    private var unavailable = false
+    private var checking = false
+    private var preparing = false
+    private var launchStatus: LaunchAtLoginStatus = .unsupported
+    private var notificationPermission: NotificationPermission = .notRequested
+    private var notifiedVersion: String?
+    private var notifiedProblem: String?
+    private var dismissedProblem: String?
+    private var managerRelease: ManagerRelease?
+    private var stagedManager: ManagerUpdateStaged?
+    private var managerUpdate: ManagerReleaseDisplay = .unchecked
+    private var statusLoop: Task<Void, Never>?
+    private var updateLoop: Task<Void, Never>?
 
-    public init(services: any AppModelServicing,
-                processEvents: EventBus<DSHManagerRuntime.ProcessEvent> = EventBus(),
-                logEvents: EventBus<LogEvent> = EventBus(),
-                bootstrap: RecoveryBootstrap? = nil) {
-        self.services = services
-        self.processEventSource = processEvents
-        self.logEventSource = logEvents
-        self.bootstrap = bootstrap ?? RecoveryBootstrap(recover: { try await services.recover() })
+    var migrated: () -> Void = {}
+    var relaunch: (URL) async -> Void = { _ in }
+
+    var menu: MenuState {
+        MenuState(service: service, currentVersion: snapshot?.current?.exactVersion.description,
+                  channel: snapshot?.settings.channel ?? "alpha", channels: snapshot?.channels ?? [],
+                  latestVersion: snapshot?.latestVersion?.description, release: checking && !preparing ? .checking : releaseDisplay,
+                  activity: activity ?? (checking && service == .notInstalled ? "正在检查可用版本…" : nil),
+                  notice: notice ?? visibleAttentionMessage, recoveryPending: snapshot?.recoveryPending == true && service == .attention)
     }
 
-    public func start() async {
-        await performRecovery()
-        await subscribe()
-    }
-    public func stop() {
-        refreshTask?.cancel()
-        processTask?.cancel()
-        logTask?.cancel()
-        refreshTask = nil
-        processTask = nil
-        logTask = nil
-    }
-    public func refresh() async { await performRecoveryIfNeeded(); await loadSnapshot() }
-
-    public func performRecoveryIfNeeded() async {
-        guard !recoveryCompleted else { return }
-        await performRecovery()
-    }
-    private func performRecovery() async {
-        guard !isRecovering else { return }
-        isRecovering = true
-        defer { isRecovering = false }
-        do {
-            recoveryReports = try await bootstrap.recover()
-            recoveryCompleted = !recoveryReports.contains { $0.outcome == .recoveryRequired }
-            if let reason = recoveryReports.first(where: { $0.outcome == .recoveryRequired })?.reason {
-                lastActionMessage = "恢复需要处理：\(reason)"
-            }
-            await loadSnapshot()
-        } catch {
-            recoveryCompleted = false
-            record(error)
-            await loadSnapshot()
+    var service: ServiceDisplay {
+        guard let snapshot else { return unavailable ? .unavailable : .loading }
+        if !migrationRows.isEmpty { return .migrationRequired }
+        if snapshot.recoveryPending, case .needsAttention = snapshot.service { return .attention }
+        if unavailable { return .unavailable }
+        if case .needsAttention = snapshot.service { return .attention }
+        guard snapshot.current != nil else { return .notInstalled }
+        switch snapshot.service {
+        case .running: return .running
+        case .stopped: return .stopped
+        case .starting: return .starting
+        case .needsAttention: return .attention
         }
     }
 
-    public func start(instanceID: InstanceID) async {
-        await command(instanceID: instanceID, { try await self.services.start(instanceID: instanceID) })
-    }
-    public func stop(instanceID: InstanceID, policy: StopPolicy = .graceful(timeout: .seconds(10))) async {
-        await command(instanceID: instanceID, { try await self.services.stop(instanceID: instanceID, policy: policy) })
-    }
-    public func restart(instanceID: InstanceID) async {
-        await command(instanceID: instanceID, { try await self.services.restart(instanceID: instanceID) })
-    }
-    public func openWeb(instanceID: InstanceID) async {
-        await command(instanceID: instanceID, { try await self.services.openWeb(instanceID: instanceID) })
-    }
-    public func report(_ message: String) { lastActionMessage = message }
-    func replaceWith(_ replacement: AppModel) {
-        snapshot = replacement.snapshot
-        isLoading = replacement.isLoading
-        recoveryCompleted = replacement.recoveryCompleted
-        recoveryReports = replacement.recoveryReports
-        lastActionMessage = replacement.lastActionMessage
-        services = replacement.services
-        processEventSource = replacement.processEventSource
-        logEventSource = replacement.logEventSource
-        bootstrap = replacement.bootstrap
-    }
-    public func exportDiagnostics(instanceID: InstanceID?) async {
-        do {
-            let report = try await services.exportDiagnostics(instanceID: instanceID)
-            lastActionMessage = "诊断已导出：\(report.url.lastPathComponent)"
-        } catch { record(error) }
-    }
-    public func checkUpdates() async {
-        do {
-            try await services.checkUpdates()
-            lastActionMessage = "已检查所有实例的动态 Registry 更新。"
-        } catch { record(error) }
+    var versions: [InstalledVersionRow] {
+        guard let snapshot else { return [] }
+        return snapshot.history.sorted {
+            if $0.id == snapshot.current?.id { return $1.id != snapshot.current?.id }
+            if $1.id == snapshot.current?.id { return false }
+            return $0.installedAt > $1.installedAt
+        }.map {
+            InstalledVersionRow(id: $0.id, version: $0.exactVersion.description, installedAt: $0.installedAt,
+                                isCurrent: $0.id == snapshot.current?.id)
+        }
     }
 
-    private func command(instanceID: InstanceID, _ operation: @escaping @Sendable () async throws -> Void) async {
-        guard recoveryCompleted else {
-            lastActionMessage = recoveryReports.contains { $0.outcome == .recoveryRequired }
-                ? "请先在维护页检查待恢复事务，再操作实例。" : "正在恢复实例状态，请稍后再试。"
+    var backups: [BackupRow] {
+        (snapshot?.backups ?? []).sorted { $0.createdAt > $1.createdAt }.map {
+            BackupRow(id: $0.id, version: $0.version?.description, createdAt: $0.createdAt)
+        }
+    }
+
+    var migrationRows: [MigrationRow] {
+        let candidates: [LegacyDataCandidate]
+        switch snapshot?.migration {
+        case .choose(let source): candidates = source
+        case .automatic(let source): candidates = [source]
+        default: return []
+        }
+        return candidates.map {
+            MigrationRow(id: $0.id, name: $0.displayName, path: $0.location.rawValue,
+                         version: $0.version, lastUsed: $0.lastUsed)
+        }
+    }
+
+    var settings: SettingsState {
+        SettingsState(channel: menu.channel, channels: menu.channels,
+                      historyLimit: snapshot?.settings.historicalVersionLimit ?? 3,
+                      autoStart: snapshot?.settings.autoStart ?? true, launchStatus: launchStatus,
+                      managerVersion: graph?.managerUpdates.currentVersion()?.description,
+                      managerUpdate: managerUpdate, busy: activity != nil,
+                      notificationStatus: notificationText)
+    }
+
+    var canInstallManagerUpdate: Bool {
+        snapshot?.service == .stopped && migrationRows.isEmpty && !preparing
+    }
+
+    var isBusy: Bool {
+        if case .working = managerUpdate { return true }
+        return activity != nil
+    }
+
+    func connect(_ graph: CompositionRoot) {
+        self.graph = graph
+    }
+
+    func bootstrap() async {
+        guard let graph, activity == nil else { return }
+        unavailable = false
+        activity = "正在检查 DSH 环境…"
+        notice = nil
+        do {
+            snapshot = try await graph.runtime.bootstrap()
+        } catch {
+            unavailable = true
+            snapshot = try? await graph.runtime.snapshot()
+            report(error, operation: "启动检查")
+        }
+        activity = nil
+        await refreshSystemSettings()
+        if statusLoop == nil {
+            statusLoop = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    guard let self else { return }
+                    if activity == nil { await refresh() }
+                }
+            }
+        }
+        if updateLoop == nil {
+            updateLoop = Task { [weak self] in
+                while !Task.isCancelled {
+                    guard self != nil else { return }
+                    await self?.discoverUpdates(automatic: true)
+                    do { try await Task.sleep(for: .seconds(6 * 60 * 60)) } catch { return }
+                }
+            }
+        }
+    }
+
+    func refreshSystemSettings() async {
+        guard let graph else { return }
+        launchStatus = await graph.launchAtLogin.currentStatus()
+        notificationPermission = await graph.notifications.permission()
+    }
+
+    func refreshLogs() async {
+        guard let runtime = graph?.runtime else { return }
+        do {
+            let recent = try await runtime.recentLogs()
+            if recent != logs { logs = recent }
+        } catch {
+            report(error, operation: "读取日志")
+        }
+    }
+
+    func detach() async {
+        statusLoop?.cancel()
+        updateLoop?.cancel()
+        await graph?.runtime.detach()
+    }
+
+    func report(_ message: String) {
+        notice = message
+    }
+
+    func perform(_ action: ManagerAction, preparedID: String? = nil) async {
+        if case .dismissNotice = action {
+            if notice == nil { dismissedProblem = attentionMessage }
+            notice = nil
             return
         }
-        guard !busyInstanceIDs.contains(instanceID) else { return }
-        busyInstanceIDs.insert(instanceID)
-        defer { busyInstanceIDs.remove(instanceID) }
-        do { try await operation(); await loadSnapshot() } catch { record(error) }
-    }
-    private func subscribe() async {
-        guard processTask == nil, logTask == nil else { return }
-        let processBus = processEventSource!
-        let processSubscription = await processBus.subscribe()
-        processTask = Task { [weak self] in
-            for await envelope in processSubscription {
-                guard !Task.isCancelled else { return }
-                await self?.consumeProcess(envelope)
+        guard let graph else { return }
+        let runtime = graph.runtime
+        switch action {
+        case .retryStartup:
+            await bootstrap()
+        case .migrate(let id):
+            let succeeded = await work("正在复制 DSH 数据…", operation: "迁移数据") {
+                try await runtime.migrate(selection: id)
             }
-        }
-        let logBus = logEventSource!
-        let logSubscription = await logBus.subscribe()
-        logTask = Task { [weak self] in
-            for await envelope in logSubscription {
-                guard !Task.isCancelled else { return }
-                await self?.consumeLog(envelope)
+            if succeeded {
+                migrated()
+                await discoverUpdates(automatic: true)
             }
+        case .install:
+            if await work("正在安装 Node.js 和 DSH…", operation: "安装 DSH", {
+                try await runtime.install(channel: self.menu.channel)
+            }), notificationPermission == .notRequested {
+                notificationPermission = await graph.notifications.requestPermission()
+            }
+        case .chooseChannel(let channel):
+            if await work("正在保存渠道…", operation: "更改渠道", { try await runtime.setChannel(channel) }) {
+                await discoverUpdates(automatic: false)
+            }
+        case .open:
+            notice = nil
+            do { try await runtime.openInBrowser(using: graph.browser) }
+            catch { report(error, operation: "打开 DSH") }
+        case .start:
+            _ = await work("正在启动 DSH…", operation: "启动 DSH") { try await runtime.start() }
+        case .stop:
+            _ = await work("正在停止 DSH…", operation: "停止 DSH") { try await runtime.stop() }
+        case .restart:
+            _ = await work("正在重启 DSH…", operation: "重启 DSH") { try await runtime.restart() }
+        case .checkUpdates:
+            await discoverUpdates(automatic: false)
+        case .prepareUpdate:
+            await prepareUpdate(manually: true)
+        case .applyUpdate:
+            _ = await work("正在应用 DSH 更新…", operation: "应用更新") { try await runtime.applyPreparedUpdate(expectedID: preparedID) }
+        case .switchVersion(let version):
+            _ = await work("正在切换 DSH 版本…", operation: "切换版本") { try await runtime.switchVersion(id: version.id) }
+        case .restoreBackup(let backup):
+            _ = await work("正在恢复 DSH 数据…", operation: "恢复数据") { try await runtime.restoreBackup(id: backup.id) }
+        case .recoverDSH:
+            if await work("正在恢复 DSH…", operation: "恢复 DSH", { try await runtime.recoverInterruptedOperation() }) {
+                unavailable = false
+            }
+        case .historyLimit(let count):
+            _ = await work("正在更新版本保留设置…", operation: "保存设置") { try await runtime.setHistoryLimit(count) }
+        case .autoStart(let enabled):
+            _ = await work("正在保存启动设置…", operation: "保存设置") { try await runtime.setAutoStart(enabled) }
+        case .launchAtLogin(let enabled):
+            _ = await work("正在修改登录项…", operation: "修改登录项") {
+                if enabled { _ = try await graph.launchAtLogin.register() }
+                else { try await graph.launchAtLogin.unregister() }
+                await self.refreshSystemSettings()
+            }
+        case .requestNotifications:
+            notificationPermission = await graph.notifications.requestPermission()
+            if notificationPermission == .enabled { await notifyOfNewVersion() }
+        case .checkManagerUpdate:
+            await checkManagerUpdate(using: graph.managerUpdates)
+        case .downloadManagerUpdate:
+            await downloadManagerUpdate(using: graph.managerUpdates)
+        case .installManagerUpdate:
+            await installManagerUpdate(using: graph)
+        case .dismissNotice, .showWindow, .loginItems, .exportDiagnostics, .quit:
+            break
         }
     }
-    private var processEventSource: EventBus<DSHManagerRuntime.ProcessEvent>?
-    private var logEventSource: EventBus<LogEvent>?
 
-    private func consumeProcess(_ envelope: EventEnvelope<DSHManagerRuntime.ProcessEvent>) async {
-        await services.processEvent(envelope.event)
-        if let gap = envelope.gap(after: lastProcessSequence) {
-            lastActionMessage = "事件序号存在缺口，正在重新读取权威快照（缺失 \(gap.missingCount) 条）。"
+    func diagnosticReport() async -> String {
+        await refreshLogs()
+        let now = Date().formatted(.iso8601)
+        let redactor = SecretRedactor()
+        let overview = ["DSH Manager \(settings.managerVersion ?? "—")",
+                        "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
+                        "采集时间 \(now)",
+                        "DSH \(menu.currentVersion ?? "—") · \(menu.channel) · \(service.label)"]
+        let rows = logs.compactMap { event -> String? in
+            let message = redactor.redact(event.message)
+            guard redactor.scan(message).isEmpty else { return nil }
+            return "[\(event.timestamp.formatted(.iso8601))] [\(event.level.rawValue)] \(message)"
         }
-        lastProcessSequence = envelope.sequence
-        scheduleRefresh()
+        return (overview + ["", "最近日志"] + rows).joined(separator: "\n") + "\n"
     }
-    private func consumeLog(_ envelope: EventEnvelope<LogEvent>) async {
-        if let gap = envelope.gap(after: lastLogSequence) {
-            lastActionMessage = "日志事件存在缺口，正在重新读取权威快照（缺失 \(gap.missingCount) 条）。"
+
+    private var attentionMessage: String? {
+        guard case .needsAttention(let message) = snapshot?.service else { return nil }
+        return Self.displayMessage(message)
+    }
+
+    private var visibleAttentionMessage: String? {
+        let problem = attentionMessage
+        return problem == dismissedProblem ? nil : problem
+    }
+
+    private var releaseDisplay: ReleaseDisplay {
+        if preparing { return .preparing }
+        if let previous = snapshot?.current?.exactVersion,
+           let next = snapshot?.preparedVersion?.exactVersion {
+            return .prepared(downgrade: next < previous)
         }
-        lastLogSequence = envelope.sequence
+        guard let latest = snapshot?.latestVersion, let current = snapshot?.current?.exactVersion else { return .unchecked }
+        if latest.description == current.description { return .current }
+        if latest < current { return .olderChannelVersion }
+        return .available
     }
-    private func scheduleRefresh() {
-        guard refreshTask == nil else { return }
-        refreshTask = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(120))
-            guard !Task.isCancelled else { return }
-            await self?.loadSnapshot()
-            self?.refreshTask = nil
+
+    private var notificationText: String? {
+        switch notificationPermission {
+        case .notRequested: nil
+        case .enabled: "已允许 DSH 更新提醒"
+        case .disabled: "通知已关闭，可在系统设置中更改。"
+        case .unavailable: "当前运行环境不支持系统通知。"
         }
     }
-    private func loadSnapshot() async {
+
+    private func refresh() async {
+        guard let graph else { return }
         do {
-            let next = try await services.snapshot()
-            guard !Task.isCancelled else { return }
-            snapshot = next
-            isLoading = false
+            snapshot = try await graph.runtime.snapshot()
+            if let attentionMessage {
+                if notifiedProblem != attentionMessage {
+                    notifiedProblem = attentionMessage
+                    await graph.notifications.notify(id: "dsh-recovery", title: "DSH 需要检查",
+                                                     body: "从菜单栏查看 DSH 状态和日志。")
+                }
+            } else {
+                notifiedProblem = nil
+                dismissedProblem = nil
+            }
         } catch {
-            snapshot = AppSnapshot(rows: snapshot.rows, observedAt: snapshot.observedAt,
-                                   hasError: true, errorSummary: Self.safeSummary(error))
-            isLoading = false
+            if snapshot == nil { unavailable = true }
+            report(error, operation: "读取 DSH 状态")
         }
     }
-    private func record(_ error: any Error) {
-        if let domain = error as? any DomainError { lastActionMessage = "\(domain.userImpact) \(domain.recoveryActions.map(\.rawValue).joined(separator: "、"))" }
-        else { lastActionMessage = "操作未完成；状态未改变。请重试或导出诊断。" }
+
+    private func work(_ message: String, operation: String, _ execute: () async throws -> Void) async -> Bool {
+        guard activity == nil else { return false }
+        activity = message
+        notice = nil
+        defer { activity = nil }
+        do {
+            try await execute()
+            await refresh()
+            return true
+        } catch {
+            await refresh()
+            report(error, operation: operation)
+            return false
+        }
     }
-    private static func safeSummary(_ error: any Error) -> String {
-        if let domain = error as? any DomainError { return "\(domain.message) \(domain.userImpact)" }
-        return "无法读取实例状态。已保留上次快照。请重试或导出诊断。"
+
+    private func discoverUpdates(automatic: Bool) async {
+        guard let runtime = graph?.runtime, !checking, activity == nil, snapshot != nil, migrationRows.isEmpty else { return }
+        checking = true
+        defer { checking = false }
+        if !automatic { notice = nil }
+        do {
+            _ = try await runtime.checkForUpdates()
+            await refresh()
+            await notifyOfNewVersion()
+            if releaseDisplay == .available, snapshot?.recoveryPending != true { await prepareUpdate(manually: false) }
+            if !automatic, releaseDisplay == .current { notice = "DSH 已是当前渠道的最新版本。" }
+            if menu.latestVersion == nil && service == .notInstalled {
+                notice = "当前渠道无可用版本。请选择另一个官方渠道。"
+            }
+        } catch {
+            if !automatic || service == .notInstalled { report(error, operation: "检查 DSH 版本") }
+        }
+    }
+
+    private func prepareUpdate(manually: Bool) async {
+        guard let runtime = graph?.runtime, !preparing, activity == nil,
+              releaseDisplay == .available || manually && releaseDisplay == .olderChannelVersion else { return }
+        preparing = true
+        if manually { notice = nil }
+        defer { preparing = false }
+        do {
+            _ = try await runtime.prepareUpdate()
+            await refresh()
+        } catch {
+            if manually { report(error, operation: "准备 DSH 更新") }
+        }
+    }
+
+    private func notifyOfNewVersion() async {
+        guard let graph, notificationPermission == .enabled,
+              let latest = snapshot?.latestVersion, let current = snapshot?.current?.exactVersion,
+              latest > current, notifiedVersion != latest.description else { return }
+        notifiedVersion = latest.description
+        await graph.notifications.notify(id: "dsh-update-\(latest.description)", title: "发现 DSH 更新",
+                                         body: "版本 \(latest.description) 已发布，可在菜单栏查看。")
+    }
+
+    private func checkManagerUpdate(using updater: ManagerUpdateService) async {
+        guard !isBusy else { return }
+        managerUpdate = .working("正在检查…")
+        notice = nil
+        do {
+            switch try await updater.check(forceRefresh: true) {
+            case .upToDate:
+                managerRelease = nil
+                managerUpdate = .current
+            case .available(let release):
+                managerRelease = release
+                managerUpdate = .available(release.version.description)
+            }
+        } catch {
+            updateFailed(error, operation: "检查 Manager 更新")
+        }
+    }
+
+    private func downloadManagerUpdate(using updater: ManagerUpdateService) async {
+        guard !isBusy, let release = managerRelease else { return }
+        managerUpdate = .working("正在下载并验证…")
+        notice = nil
+        do {
+            stagedManager = try await updater.download(release)
+            managerUpdate = .ready(release.version.description)
+        } catch {
+            updateFailed(error, operation: "下载 Manager 更新")
+        }
+    }
+
+    private func installManagerUpdate(using graph: CompositionRoot) async {
+        guard !isBusy, canInstallManagerUpdate, let stagedManager else { return }
+        managerUpdate = .working("正在安装 Manager 更新…")
+        activity = "正在安装 Manager 更新…"
+        defer { activity = nil }
+        notice = nil
+        do {
+            try await graph.runtime.prepareForManagerUpdate()
+            let result: ManagerUpdateInstallResult
+            do {
+                result = try await graph.managerUpdates.install(stagedManager)
+            } catch {
+                await graph.runtime.cancelManagerUpdatePreparation()
+                throw error
+            }
+            await relaunch(result.appURL)
+        } catch {
+            updateFailed(error, operation: "安装 Manager 更新")
+        }
+    }
+
+    private func updateFailed(_ error: any Error, operation: String) {
+        report(error, operation: operation)
+        managerUpdate = .failed(notice ?? operation)
+    }
+
+    private func report(_ error: any Error, operation: String) {
+        let detail: String
+        if let failure = error as? ManagerUpdateFailure { detail = failure.message }
+        else if let failure = error as? any DomainError { detail = failure.message }
+        else { detail = error.localizedDescription }
+        let clean = Self.displayMessage(detail)
+        notice = clean.isEmpty ? "\(operation)失败。请查看日志。" : "\(operation)失败。\(clean)"
+    }
+
+    private static func displayMessage(_ message: String) -> String {
+        NotificationSanitizer.sanitize(title: "DSH Manager", body: SecretRedactor().redact(message)).body
     }
 }

@@ -1,6 +1,5 @@
 import Foundation
 import UserNotifications
-import DSHManagerCore
 
 public struct SanitizedNotificationCopy: Sendable, Hashable {
     public let title: String
@@ -50,118 +49,59 @@ public enum NotificationSanitizer {
     }
 }
 
-public struct DeliveredNotificationRecord: Sendable, Hashable {
-    public let id: String
-    public let instanceID: InstanceID?
+public enum NotificationPermission: Sendable {
+    case notRequested, enabled, disabled, unavailable
 }
 
 @MainActor
-public protocol UserNotificationCentering: AnyObject {
-    func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool
-    func add(_ request: UNNotificationRequest)
-    func deliveredNotificationRecords() async -> [DeliveredNotificationRecord]
-    func removeDeliveredNotifications(withIdentifiers identifiers: [String])
-    func removeAllDeliveredNotifications()
-}
+public final class LiveNotificationCenter: NSObject, UNUserNotificationCenterDelegate {
+    private let center: UNUserNotificationCenter?
+    private let reveal: @MainActor () -> Void
 
-public enum NotificationCenterError: Error, Sendable {
-    case authorizationFailed
-}
-
-@MainActor
-public final class LiveUserNotificationCenter: UserNotificationCentering {
-    private let suppliedCenter: UNUserNotificationCenter?
-    private var center: UNUserNotificationCenter { suppliedCenter ?? .current() }
-
-    public init(center: UNUserNotificationCenter? = nil) {
-        self.suppliedCenter = center
+    public init(enabled: Bool, reveal: @escaping @MainActor () -> Void) {
+        center = enabled ? .current() : nil
+        self.reveal = reveal
+        super.init()
+        center?.delegate = self
     }
 
-    public func requestAuthorization(options: UNAuthorizationOptions) async throws -> Bool {
-        try await withCheckedThrowingContinuation { continuation in
-            center.requestAuthorization(options: options) { granted, error in
-                if error != nil {
-                    continuation.resume(throwing: NotificationCenterError.authorizationFailed)
-                } else {
-                    continuation.resume(returning: granted)
-                }
-            }
+    public func permission() async -> NotificationPermission {
+        guard let center else { return .unavailable }
+        switch await center.notificationSettings().authorizationStatus {
+        case .notDetermined: return .notRequested
+        case .authorized, .provisional, .ephemeral: return .enabled
+        case .denied: return .disabled
+        @unknown default: return .unavailable
         }
     }
 
-    public func add(_ request: UNNotificationRequest) {
-        center.add(request) { _ in }
-    }
-
-    public func deliveredNotificationRecords() async -> [DeliveredNotificationRecord] {
-        await withCheckedContinuation { continuation in
-            center.getDeliveredNotifications { notifications in
-                let records = notifications.map { notification in
-                    DeliveredNotificationRecord(
-                        id: notification.request.identifier,
-                        instanceID: (notification.request.content.userInfo["instanceID"] as? String)
-                            .map(InstanceID.init(rawValue:))
-                    )
-                }
-                continuation.resume(returning: records)
-            }
+    public func requestPermission() async -> NotificationPermission {
+        guard let center else { return .unavailable }
+        if let granted = try? await center.requestAuthorization(options: [.alert, .sound]) {
+            return granted ? .enabled : .disabled
         }
+        return await permission()
     }
 
-    public func removeDeliveredNotifications(withIdentifiers identifiers: [String]) {
-        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    public func notify(id: String, title: String, body: String) async {
+        guard let center, await permission() == .enabled else { return }
+        let copy = NotificationSanitizer.sanitize(title: title, body: body)
+        let message = UNMutableNotificationContent()
+        message.title = copy.title
+        message.body = copy.body
+        message.sound = .default
+        try? await center.add(UNNotificationRequest(identifier: id, content: message, trigger: nil))
     }
 
-    public func removeAllDeliveredNotifications() {
-        center.removeAllDeliveredNotifications()
-    }
-}
-
-@MainActor
-public final class LiveNotificationCenter: ManagerNotificationCenter {
-    private let center: any UserNotificationCentering
-
-    public init(center: any UserNotificationCentering = LiveUserNotificationCenter()) {
-        self.center = center
+    public nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse
+    ) async {
+        await MainActor.run { reveal() }
     }
 
-    public func requestAuthorization() async throws -> Bool {
-        do {
-            return try await center.requestAuthorization(options: [.alert, .sound])
-        } catch {
-            throw NotificationCenterError.authorizationFailed
-        }
-    }
-
-    public func notify(_ notification: ManagerNotification) async {
-        let copy = NotificationSanitizer.sanitize(title: notification.title, body: notification.body)
-        let content = UNMutableNotificationContent()
-        content.title = copy.title
-        content.body = copy.body
-        content.sound = .default
-        if let instanceID = notification.instanceID {
-            content.userInfo = ["instanceID": instanceID.rawValue]
-        }
-
-        let request = UNNotificationRequest(
-            identifier: notification.id,
-            content: content,
-            trigger: nil
-        )
-        center.add(request)
-    }
-
-    public func removeDeliveredNotifications(instanceID: InstanceID?) async {
-        if instanceID == nil {
-            center.removeAllDeliveredNotifications()
-            return
-        }
-        let records = await center.deliveredNotificationRecords()
-        let identifiers = records
-            .filter { $0.instanceID == instanceID }
-            .map(\.id)
-        if !identifiers.isEmpty {
-            center.removeDeliveredNotifications(withIdentifiers: identifiers)
-        }
+    public nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter, willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list, .sound]
     }
 }

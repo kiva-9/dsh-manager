@@ -26,13 +26,14 @@ public struct HelperLaunchSpec: Sendable {
 }
 
 public protocol HelperLaunching: Sendable {
-    func launch(_ spec: HelperLaunchSpec) async throws -> Int32
+    func launch(_ spec: HelperLaunchSpec, beforeBootstrap: @Sendable (Int32) async throws -> Void) async throws -> Int32
 }
 
 public struct LiveHelperLauncher: HelperLaunching {
     public init() {}
 
-    public func launch(_ spec: HelperLaunchSpec) async throws -> Int32 {
+    public func launch(_ spec: HelperLaunchSpec,
+                       beforeBootstrap: @Sendable (Int32) async throws -> Void) async throws -> Int32 {
         guard FileManager.default.isExecutableFile(atPath: spec.executable.rawValue),
               spec.bootstrapToken.count == 32 else {
             throw ProcessSupervisorError.invalidHelperConfiguration
@@ -42,17 +43,10 @@ public struct LiveHelperLauncher: HelperLaunching {
         guard pipe(&pipeFDs) == 0 else { throw ProcessSupervisorError.helperSpawnFailed }
         let readFD = pipeFDs[0]
         let writeFD = pipeFDs[1]
+        defer { _ = close(writeFD) }
         _ = fcntl(readFD, F_SETFD, FD_CLOEXEC)
         _ = fcntl(writeFD, F_SETFD, FD_CLOEXEC)
-        let writeResult = spec.bootstrapToken.withUnsafeBytes { pointer in
-            Darwin.write(writeFD, pointer.baseAddress, spec.bootstrapToken.count)
-        }
-        guard writeResult == spec.bootstrapToken.count else {
-            _ = close(readFD)
-            _ = close(writeFD)
-            throw ProcessSupervisorError.helperSpawnFailed
-        }
-        _ = close(writeFD)
+        _ = fcntl(writeFD, F_SETNOSIGPIPE, 1)
 
         var actions: posix_spawn_file_actions_t?
         var attributes: posix_spawnattr_t?
@@ -97,7 +91,33 @@ public struct LiveHelperLauncher: HelperLaunching {
                                  envp)
         _ = close(readFD)
         guard result == 0, pid > 1 else { throw ProcessSupervisorError.helperSpawnFailed }
+        do {
+            // The broker cannot start Node until the spawn identity has been persisted.
+            try await beforeBootstrap(pid)
+            let written = spec.bootstrapToken.withUnsafeBytes { pointer in
+                Darwin.write(writeFD, pointer.baseAddress, spec.bootstrapToken.count)
+            }
+            guard written == spec.bootstrapToken.count else {
+                throw ProcessSupervisorError.helperSpawnFailed
+            }
+        } catch {
+            Self.reapOnExit(pid)
+            throw error
+        }
         return pid
+    }
+
+    static func reapOnExit(_ pid: Int32) {
+        var status: Int32 = 0
+        let exited = waitpid(pid, &status, WNOHANG)
+        if exited == pid || (exited < 0 && errno == ECHILD) { return }
+        let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .global(qos: .utility))
+        source.setEventHandler {
+            var status: Int32 = 0
+            while waitpid(pid, &status, WNOHANG) < 0 && errno == EINTR {}
+            source.cancel()
+        }
+        source.resume()
     }
 
     private static func sanitizedEnvironment(_ requested: [String: String]) -> [String: String] {

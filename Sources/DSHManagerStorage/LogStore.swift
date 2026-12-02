@@ -69,6 +69,15 @@ public actor LogStore: LogStoring {
         }
     }
 
+    public func recent(limit: Int = 300) -> [LogEvent] {
+        guard limit > 0 else { return [] }
+        let latest = index.sorted {
+            if $0.timestamp == $1.timestamp { return $0.id.rawValue < $1.id.rawValue }
+            return $0.timestamp < $1.timestamp
+        }.suffix(limit)
+        return latest.map { Self.redact($0, using: redactor) }
+    }
+
     public func search(_ query: LogSearchQuery) async throws -> [LogEvent] {
         var matches: [LogEvent] = []
         for directory in try logDirectories() {

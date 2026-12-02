@@ -1,6 +1,5 @@
 import Foundation
 
-/// A strongly typed identifier. The domain marker prevents accidental ID reuse.
 public struct DomainID<Domain: Sendable & Hashable>: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
     public let rawValue: String
 
@@ -32,25 +31,33 @@ extension DomainID: ExpressibleByStringLiteral {
 }
 
 public enum InstanceIDDomain: Sendable, Hashable {}
+
 public enum NodeRuntimeIDDomain: Sendable, Hashable {}
+
 public enum RuntimeGenerationIDDomain: Sendable, Hashable {}
-public enum DataGenerationIDDomain: Sendable, Hashable {}
-public enum ActivationIDDomain: Sendable, Hashable {}
+
 public enum LaunchIDDomain: Sendable, Hashable {}
+
 public enum UpdateTransactionIDDomain: Sendable, Hashable {}
+
 public enum BackupIDDomain: Sendable, Hashable {}
+
 public enum LogEventIDDomain: Sendable, Hashable {}
-public enum InstallCacheKeyDomain: Sendable, Hashable {}
+
 public enum FileLeaseIDDomain: Sendable, Hashable {}
 
 public typealias InstanceID = DomainID<InstanceIDDomain>
+
 public typealias NodeRuntimeID = DomainID<NodeRuntimeIDDomain>
+
 public typealias RuntimeGenerationID = DomainID<RuntimeGenerationIDDomain>
-public typealias DataGenerationID = DomainID<DataGenerationIDDomain>
-public typealias ActivationID = DomainID<ActivationIDDomain>
+
 public typealias LaunchID = DomainID<LaunchIDDomain>
+
 public typealias UpdateTransactionID = DomainID<UpdateTransactionIDDomain>
+
 public typealias BackupID = DomainID<BackupIDDomain>
+
 public typealias LogEventID = DomainID<LogEventIDDomain>
-public typealias InstallCacheKey = DomainID<InstallCacheKeyDomain>
+
 public typealias FileLeaseID = DomainID<FileLeaseIDDomain>

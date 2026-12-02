@@ -63,7 +63,6 @@ public struct NpmWorkspace: Sendable, Hashable {
                         npmCLI: URL,
                         arguments: [String],
                         workingDirectory: AbsolutePath,
-                        additionalEnvironment: [String: String] = [:],
                         timeout: TimeInterval = 300) throws -> NpmCommand {
         let nodeURL = node.directory.url.appendingPathComponent("bin/node")
         guard FileManager.default.fileExists(atPath: nodeURL.path),
@@ -71,17 +70,10 @@ public struct NpmWorkspace: Sendable, Hashable {
             throw InstallerSupport.error("install.npm_missing", "The selected Node runtime does not contain Node and npm.")
         }
         try InstallerSupport.ensurePrivateDirectory(workingDirectory)
-        var environment = baseEnvironment(node: node)
-        for (key, value) in additionalEnvironment {
-            guard Self.allowedAdditionalKeys.contains(key) else {
-                throw InstallerSupport.error("install.environment_rejected", "An installer environment override is not allowed.")
-            }
-            environment[key] = value
-        }
         return NpmCommand(executableURL: nodeURL,
                           arguments: [npmCLI.path] + arguments,
                           workingDirectory: workingDirectory.url,
-                          environment: environment,
+                          environment: baseEnvironment(node: node),
                           outputDirectory: temporary.url,
                           timeout: max(1, timeout))
     }
@@ -104,9 +96,7 @@ public struct NpmWorkspace: Sendable, Hashable {
         ]
     }
 
-    private static let allowedAdditionalKeys: Set<String> = [
-        "DSH_HOME", "DSH_AGENTS_HOME", "DSH_PROFILE", "CI", "NO_COLOR"
-    ]
+
 }
 
 public struct NpmCommandRunner: Sendable {

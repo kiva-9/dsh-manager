@@ -3,17 +3,19 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP=${1:-"$ROOT/build/DSHManager.app"}
-VERSION=${MARKETING_VERSION:-1.0.0}
+VERSION=${MARKETING_VERSION:-2.0.0}
 DIST=${DIST_DIR:-"$ROOT/build/dist"}
 DMG="$DIST/DSHManager-$VERSION-arm64.dmg"
 ZIP="$DIST/DSHManager-$VERSION-arm64.zip"
-STAGE="$ROOT/build/dmg-stage"
+
 
 cd "$ROOT"
 [ -d "$APP" ] || sh Scripts/assemble-app.sh "$APP"
 mkdir -p "$DIST"
-rm -r "$STAGE" 2>/dev/null || true
-mkdir -p "$STAGE"
+actual_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
+[ "$actual_version" = "$VERSION" ] || { echo "Expected Manager $VERSION, found $actual_version in $APP. Assemble the requested version first." >&2; exit 1; }
+STAGE=$(mktemp -d "${TMPDIR:-/tmp}/dsh-dmg.XXXXXX")
+trap 'rm -rf "$STAGE"' EXIT
 cp -R "$APP" "$STAGE/DSHManager.app"
 ln -s /Applications "$STAGE/Applications"
 
