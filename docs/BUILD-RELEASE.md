@@ -1,35 +1,36 @@
-# 构建、验收与发行
+# 构建与发版
 
-## 本机
+## 本地候选包
 
-使用 Apple Silicon Mac、macOS 14 或更高版本及 Swift 6.2 工具链。完整 Xcode 可运行全部 Swift Testing / XCTest。仅安装 Command Line Tools 也可构建 app，运行 helper 进程测试、Manager 自更新夹具和 SwiftUI 渲染。
+需要 Go 1.26 或更新版本。打包不需要调用 DSH/npm；运行官方 DSH 或执行隔离验证才需要 Node/npm。请在仓库根目录运行对应平台的脚本。
 
-```sh
-sh Scripts/run-tests.sh
-sh Scripts/assemble-app.sh
-sh Scripts/package-release.sh
-sh Scripts/verify-candidate.sh build/dist
+Windows 11 x64（打包 GUI，运行时需要 WebView2）：
+
+```powershell
+powershell -NoProfile -File launcher/scripts/package-windows.ps1
 ```
 
-输出包括 ARM64 app、DMG、ZIP、SHA256SUMS、SBOM 和构建来源。默认 Manager 版本为 2.0.0。需要时可设置 `MARKETING_VERSION`、`BUILD_NUMBER`、`GIT_COMMIT` 和 `SOURCE_DIRTY`。本机未配置签名身份时使用 ad-hoc 签名。
-
-真实 npm 场景每次创建新的私有临时根，使用测试钥匙串实现和真实 helper。成功后清理测试服务和目录。检查默认浏览器接收动作时，会在系统默认浏览器打开一次本次测试的官方页面。
+Apple Silicon Mac（需要 Xcode Command Line Tools 和 CGO）：
 
 ```sh
-.build/release/dsh-smoke live --open-browser
-.build/release/dsh-smoke self-update
+bash launcher/scripts/package-macos.sh
 ```
 
-手工调试可运行 `DSHMANAGER_STATE_ROOT="$PWD/.local-state" build/DSHManager.app/Contents/MacOS/DSHManager`。隔离根模式避免为真实应用更改系统登录项或发通知。
+产物在 `launcher/build/`：`DSH-Manager-windows-x64.zip`、`DSH-Manager-macos-arm64.zip`。Windows ZIP 包含 `DSHManager.exe`，macOS ZIP 包含 `DSH Manager.app`；两者均带依赖许可。每台机器只构建本机平台的原生包。
 
 ## GitHub Actions
 
-| 工作流 | 触发与产物 |
-| --- | --- |
-| PR | Pull request 触发。Apple Silicon runner 编译、运行测试及渲染，组装并上传测试 app 与安装包。 |
-| Candidate | main 收到提交或手动启动。构建、测试、打包并核对候选包，保存候选安装包和证据。 |
-| Publish | 手工指定版本、tag 和已通过的候选 run/artifact。验证候选来源及提交，使用 production 环境签名和公证，再发布 GitHub Release。 |
+| 工作流 | 触发 | 产物或动作 |
+| --- | --- | --- |
+| [Go launcher](../.github/workflows/go-launcher.yml) | PR、`main` 的提交、被发版工作流调用 | Windows x64 与 Apple Silicon runner 分别测试、静态检查和打包，上传 `dsh-manager-candidate-windows-x64` 与 `dsh-manager-candidate-macos-arm64`。不创建 Release。 |
+| [Go launcher release candidate](../.github/workflows/release.yml) | 从默认分支手动执行 | 从本次分派的同一个提交构建两个平台，在 `dsh-manager-release-candidate` 中汇总 ZIP、`SHA256SUMS.txt` 和 `build-provenance.json`。可选择创建预发行草稿。 |
 
-Publish 需要 `SIGNING_IDENTITY`、`BUILD_CERTIFICATE_BASE64`、`BUILD_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD` 和 `APPLE_TEAM_ID`。这些值由 Actions secrets 提供。PR 和候选工作流可以使用 ad-hoc 签名独立执行。
+默认只打包：在 Actions → Go launcher release candidate → Run workflow 运行，保持 `create_draft` 关闭。无需生成 tag，也不会创建或发布 Release。
 
-Manager 自更新默认查询本仓库 Release，供下载的是 ARM64 ZIP 及对应校验信息。定制构建可设置 `DSH_MANAGER_GITHUB_REPOSITORY` 或 `DSH_MANAGER_UPDATE_FEED_URL`。切换 DSH 的 npm 渠道不会改变 Manager 的更新来源。
+确实需要创建草稿时，启用 `create_draft` 并指定一个尚未使用的预发行 tag（例如 `v0.1.0-rc.1`）。工作流拒绝重用既有 tag 或 Release。草稿步骤使用 `production` 环境；可为该环境设置默认分支限制和审核人。核对草稿的提交、文件名和校验值后，再由维护者决定是否公开发布。分支上的改动需要进入默认分支，才能按这个流程发版。
+
+## 签名和更新边界
+
+候选包面向开发验证：Windows 当前未做 Authenticode 签名，macOS 仅 ad-hoc 签名、未做 Developer ID 签名或 Apple 公证。SHA-256 用于核对文件完整性，不代表平台或发行者签名。没有完成的平台信任检查不能写成已通过。
+
+Manager 的版本通过 GitHub Releases 分发；Manager 自身的应用内更新尚未接入。应用中的「检查更新」只检查官方 DSH 的 npm 渠道，不更新 Manager 或官方 Desktop。

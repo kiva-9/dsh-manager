@@ -1,0 +1,118 @@
+name: Go launcher release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: Create a draft prerelease (otherwise only upload workflow artifacts)
+        type: boolean
+        default: false
+      tag:
+        description: Unused release tag, e.g. v1.2.3-rc.1 (required only for a draft)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Validate dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          CREATE_DRAFT: ${{ inputs.create_draft }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            printf 'Dispatch this workflow from the default branch.\n' >&2
+            exit 1
+          fi
+          if [[ "$CREATE_DRAFT" == true && ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
+            printf 'A draft requires a tag like v1.2.3 or v1.2.3-rc.1.\n' >&2
+            exit 1
+          fi
+          printf 'Selected source commit: %s\n' "$GITHUB_SHA"
+
+  build:
+    needs: select
+    uses: ./.github/workflows/go-launcher.yml
+
+  aggregate:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dsh-manager-candidate-*
+          path: incoming
+      - name: Verify both package hashes and commit provenance
+        shell: bash
+        run: |
+          mkdir release
+          for platform in windows-x64 macos-arm64; do
+            dir="incoming/dsh-manager-candidate-$platform"
+            archive="DSH-Manager-$platform.zip"
+            provenance="$dir/package-provenance.json"
+            hash="$(sha256sum "$dir/$archive")"
+            jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+              --arg platform "$platform" --arg archive "$archive" --arg hash "${hash%% *}" \
+              '.sourceCommit == $sha and .repository == $repo and .workflowRun == $run and
+               .platform == $platform and .archive == $archive and .sha256 == $hash' "$provenance"
+            cp -- "$dir/$archive" "release/$archive"
+            cp -- "$provenance" "incoming/$platform.json"
+          done
+          jq -s --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            --arg repository "$GITHUB_REPOSITORY" \
+            --arg runUrl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{sourceCommit: $sha, sourceRef: $ref, repository: $repository, workflowRunUrl: $runUrl, packages: .}' \
+            incoming/windows-x64.json incoming/macos-arm64.json > release/build-provenance.json
+          cd release
+          sha256sum DSH-Manager-windows-x64.zip DSH-Manager-macos-arm64.zip build-provenance.json > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-manager-release-candidate
+          path: release/
+          if-no-files-found: error
+          overwrite: true # Allow reruns of aggregation within the same workflow run.
+          retention-days: 14
+
+  draft:
+    needs: aggregate
+    if: inputs.create_draft && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: production
+    permissions:
+      contents: write
+    concurrency:
+      group: go-launcher-draft-${{ inputs.tag }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-manager-release-candidate
+          path: release
+      - name: Create draft prerelease without modifying existing releases
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          sha256sum --check --strict SHA256SUMS.txt
+          jq -e --arg sha "$GITHUB_SHA" '.sourceCommit == $sha' build-provenance.json
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          refs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
+          if grep -Fxq -- "$RELEASE_TAG" <<< "$releases" || grep -Fxq -- "refs/tags/$RELEASE_TAG" <<< "$refs"; then
+            printf 'Release or tag already exists: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            DSH-Manager-windows-x64.zip DSH-Manager-macos-arm64.zip SHA256SUMS.txt build-provenance.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "DSH Manager $RELEASE_TAG" \
+            --notes "Candidate from $GITHUB_SHA. Windows is unsigned. macOS is ad-hoc signed only and is not notarized."

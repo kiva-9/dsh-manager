@@ -1,39 +1,28 @@
 # DSH Manager
 
-[中文](README.md) · [Acceptance results](docs/ACCEPTANCE.md)
+[简体中文](README.md) · [Build and release](docs/BUILD-RELEASE.md) · [Validation](docs/ACCEPTANCE.md)
 
-Run DeepSeek Harness Web from the macOS menu bar. Install from an official npm channel, then choose **Open DSH** to continue in your default browser. Program updates and rollbacks use the same conversations, settings, plug-ins and credentials. This community-maintained project is licensed under MIT.
+DSH Manager is a community-maintained desktop launcher for the official DeepSeek Harness Web (`dsh web`). It installs, starts, stops, updates, and rolls back DSH. The official Web UI opens in your default browser; the manager is not an official DeepSeek app and does not replace the Web UI.
 
-![Menu bar showing a running service and the Open DSH action, with sample data](docs/images/menu-dark.png)
+![DSH Manager on Windows](docs/images/windows-main.png)
 
 ## Getting started
 
-1. Drag **DSHManager.app** from the disk image into Applications and open it on an Apple Silicon Mac running macOS 14 or later. First-time installation needs access to the npm registry and nodejs.org.
-2. Click the menu bar icon. The initial channel is **alpha**. Choose another official tag from the list if desired, then install DSH. Manager reads the package's Node requirements, provisions a compatible runtime and starts the service.
-3. Choose **Open DSH**. The official Web interface handles authentication in the default browser. Closing the browser or a Manager window leaves DSH running. Manager verifies and reconnects to the background process when reopened.
-4. In Settings, enable launching Manager at login and starting DSH when Manager opens. macOS may request approval in Login Items. An explicit stop is remembered for the current boot.
+Find available builds under [GitHub Releases](https://github.com/kiva-9/dsh-manager/releases). Install a version of **Node.js and npm** that satisfies the selected DSH package's requirements.
 
-## Updating and rolling back
+- **Windows 11 x64**: Extract the ZIP and run `DSHManager.exe`. Microsoft Edge WebView2 Runtime is required.
+- **macOS 14+ on Apple Silicon**: Extract the ZIP and move `DSH Manager.app` to Applications. Check the release notes for signing and notarization details before using a candidate build.
 
-Manager periodically checks the chosen channel and prepares updates in the background. Save your work in the browser before confirming a stop, restart or update. DSH does not expose a reliable task-activity signal. Once writes have stopped, Manager backs up both data directories, switches the program and verifies that the new process serves its authenticated Web interface.
+Open the main window to install DSH and select the `latest`, `alpha`, or `next` npm channel. Closing the main window only hides it. Left-click the tray or menu-bar icon for a compact window with status, launch, restart, stop, and update controls.
 
-Version History retains the current program and three historical versions by default. You can change the count in Settings. Switching to an earlier program keeps work written after the upgrade. Data compatibility with an older program may be unknown. To recover earlier contents, choose a backup by date and program version under **Settings → Data backups**, then confirm the replacement. Manager also takes a snapshot of the current contents before the restore. Recovery needs access to the corresponding encryption key in the local macOS Keychain. After a new backup passes full verification, Manager retains the three most recent valid backups for this environment, plus any checkpoint still needed for recovery. An explicit restore finishes before its source can be retired.
+The service listens on **`http://127.0.0.1:43827/`**. After a restart, refresh the original signed-in browser tab when the service is ready. If the port is unavailable, the manager leaves the existing listener alone and does not select a different port.
 
-## Existing 1.x installations
+## Version changes and data
 
-Manager examines the old managed directories on first launch. It copies an unambiguous data source, preserves its internal profile and reuses a verified installation where possible. If several sources could be in use, choose one using its name, path and last-use date. All original data directories and other candidates are preserved. Save work, stop the old service and quit the 1.x Manager before opening 2.0. Original 1.x backups remain with the old installation.
+The manager prepares and verifies the exact target package before stopping its own Web process. It remembers up to three previously running versions. A rollback switches the program, not your sessions, configuration, agents, or credentials.
 
-The default state root is `~/Library/Application Support/com.dshmanager.app/State`. The fixed data paths beneath it are `environment/dsh-home` and `environment/agents-home`. The official Desktop app uses its own storage. Manager app updates are checked separately in Settings via GitHub Releases or a configured feed. Stop DSH before replacing the Manager app bundle.
+The managed Web instance uses the official Web profile and data paths. Official DSH Desktop keeps its own profile, and your existing `dsh` command is not replaced. If you used a previous manager with an isolated data directory, exit it before starting this one. Existing legacy data is left in place and is not migrated automatically.
 
-## Building
+The Go implementation and developer instructions are in [launcher/](launcher/README.md). Manager releases and DSH npm updates are separate.
 
-Use Swift 6.2 or later on macOS.
-
-```sh
-sh Scripts/run-tests.sh
-sh Scripts/assemble-app.sh
-sh Scripts/package-release.sh
-sh Scripts/verify-candidate.sh build/dist
-```
-
-Outputs include `build/DSHManager.app` and `build/dist/DSHManager-2.0.0-arm64.dmg`. Local builds use ad-hoc signing by default. Public distribution through the release workflow requires Developer ID and Apple notarization credentials. See the [build and verification guide](docs/BUILD-RELEASE.md).
+[MIT](LICENSE)

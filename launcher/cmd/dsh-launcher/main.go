@@ -1,0 +1,66 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/gofrs/flock"
+	"github.com/kiva-9/dsh-manager/launcher/internal/desktop"
+	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
+	"github.com/kiva-9/dsh-manager/launcher/internal/official"
+)
+
+func main() {
+	workspace := flag.String("workspace", "", "DSH Web initial working directory; defaults to the user's home")
+	flag.Parse()
+	if err := run(*workspace); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		desktop.ShowStartupError(err.Error())
+		os.Exit(1)
+	}
+}
+
+func run(workspace string) error {
+	if workspace == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return errors.New("无法确定当前用户的主目录")
+		}
+		workspace = home
+	}
+	workspace, err := filepath.Abs(workspace)
+	if err != nil {
+		return fmt.Errorf("无法解析工作区路径：%w", err)
+	}
+	if info, err := os.Stat(workspace); err != nil || !info.IsDir() {
+		return errors.New("指定的工作区目录不存在")
+	}
+	config, err := os.UserConfigDir()
+	if err != nil {
+		return errors.New("无法确定启动器的用户设置目录")
+	}
+	directory := filepath.Join(config, "DSH Manager Launcher")
+	if err := os.MkdirAll(directory, 0o700); err != nil {
+		return fmt.Errorf("无法创建启动器设置目录：%w", err)
+	}
+	lock := flock.New(filepath.Join(directory, "manager.lock"))
+	ok, err := lock.TryLock()
+	if err != nil {
+		return fmt.Errorf("无法锁定启动器的版本记录：%w", err)
+	}
+	if !ok {
+		return errors.New("启动器已经运行，请从菜单栏或系统托盘打开")
+	}
+	defer lock.Close()
+	store := launch.FileStore{Directory: directory}
+	selected, err := store.Load()
+	if err != nil {
+		return err
+	}
+	runtime := official.Runtime{StateDir: directory, Workspace: workspace, OpenURL: openBrowser}
+	controller := launch.New(runtime, store, selected)
+	return desktop.Run(controller, directory)
+}

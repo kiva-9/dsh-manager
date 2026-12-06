@@ -1,0 +1,260 @@
+package official
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
+)
+
+const listenHost = "127.0.0.1"
+const listenPort = "43827"
+
+// A private pipe translates Stop and parent exit to the official CLI's SIGINT
+// handler. In particular, Process.Signal(os.Interrupt) isn't implemented on
+// Windows and TerminateProcess would skip DSH's task and data shutdown.
+// The preload is launcher-owned; no files or options are added to DSH Home.
+const stopBridge = `
+const input = process.stdin;
+let data = '', stopped = false;
+function stop() {
+  if (stopped) return;
+  stopped = true;
+  input.pause();
+  if (process.listenerCount('SIGINT')) process.emit('SIGINT');
+  else process.exit(130);
+}
+input.setEncoding('utf8');
+input.on('data', text => {
+  data += text;
+  if (data === 'stop\n') stop();
+  else if (!'stop\n'.startsWith(data)) stop();
+});
+input.on('end', stop);
+input.on('error', stop);
+input.unref?.();
+`
+
+func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process, error) {
+	if err := assertPortFree(); err != nil {
+		return nil, err
+	}
+	bridge := "--import=data:text/javascript;base64," + base64.StdEncoding.EncodeToString([]byte(stopBridge))
+	// Do not use CommandContext: the deadline belongs to startup verification,
+	// not the lifetime of the service that was successfully started.
+	cmd := exec.Command(pkg.Node, bridge, pkg.Entry, "web", "--host", listenHost, "--port", listenPort, "--no-open")
+	cmd.Dir, cmd.Env = r.Workspace, toolEnv(pkg.Node)
+	cmd.WaitDelay = time.Second
+	hideWindow(cmd)
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, errors.New("无法建立本地停止通道")
+	}
+	capture := &readiness{urls: make(chan *url.URL, 1)}
+	cmd.Stdout, cmd.Stderr = capture, io.Discard
+	if err := cmd.Start(); err != nil {
+		input.Close()
+		return nil, errors.New("无法启动官方 DSH CLI，请检查 Node.js 安装")
+	}
+	p := &webProcess{cmd: cmd, input: input, done: make(chan struct{}), openURL: r.OpenURL}
+	go func() { _ = cmd.Wait(); close(p.done) }()
+	select {
+	case <-p.done:
+		if err := assertPortFree(); err != nil {
+			return nil, err
+		}
+		return nil, errors.New("DSH 在就绪前退出；请用官方 CLI 检查 Web Profile 的启动诊断")
+	case u := <-capture.urls:
+		if err := verifyWeb(ctx, u); err != nil {
+			p.abortStart()
+			return nil, err
+		}
+		if !p.Alive() {
+			return nil, errors.New("DSH 在就绪检查后退出")
+		}
+		p.entry = u
+		return p, nil
+	case <-ctx.Done():
+		p.abortStart()
+		return nil, errors.New("DSH 未在固定地址发布就绪入口；请检查官方 Web Profile 的启动诊断和对外 URL 设置")
+	}
+}
+
+func assertPortFree() error {
+	listener, err := net.Listen("tcp4", net.JoinHostPort(listenHost, listenPort))
+	if err != nil {
+		return errors.New("固定端口 43827 无法绑定；请检查占用或系统端口限制，启动器不会结束其他进程或更换端口")
+	}
+	return listener.Close()
+}
+
+type webProcess struct {
+	cmd         *exec.Cmd
+	input       io.WriteCloser
+	done        chan struct{}
+	entry       *url.URL
+	openURL     func(string) error
+	requestStop sync.Once
+}
+
+func (p *webProcess) Alive() bool {
+	select {
+	case <-p.done:
+		return false
+	default:
+		return true
+	}
+}
+
+func (p *webProcess) Open() error {
+	if !p.Alive() {
+		return errors.New("DSH Web 已退出，请重新启动")
+	}
+	if p.openURL == nil {
+		return errors.New("未配置系统浏览器打开方式")
+	}
+	if err := p.openURL(p.entry.String()); err != nil {
+		return errors.New("DSH Web 已运行，但系统未能打开默认浏览器")
+	}
+	return nil
+}
+
+func (p *webProcess) Stop(ctx context.Context) error {
+	if !p.Alive() {
+		return nil
+	}
+	p.requestStop.Do(func() { _, _ = io.WriteString(p.input, "stop\n"); _ = p.input.Close() })
+	select {
+	case <-p.done:
+		return nil
+	case <-ctx.Done():
+		return errors.New("DSH 尚未退出；未强制结束进程，也未切换版本")
+	}
+}
+
+func (p *webProcess) abortStart() {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	if p.Stop(ctx) == nil {
+		return
+	}
+	// This Web never passed readiness and was not opened to the user. Kill
+	// only the exact child we created rather than finding another PID by port.
+	_ = p.cmd.Process.Kill()
+	select {
+	case <-p.done:
+	case <-time.After(2 * time.Second):
+	}
+}
+
+type readiness struct {
+	line    []byte
+	discard bool
+	urls    chan *url.URL
+}
+
+func (r *readiness) Write(p []byte) (int, error) {
+	n := len(p)
+	for len(p) > 0 {
+		i := bytes.IndexByte(p, '\n')
+		part := p
+		if i >= 0 {
+			part = p[:i]
+		}
+		if len(r.line)+len(part) > 8192 {
+			r.discard = true
+		}
+		if !r.discard {
+			r.line = append(r.line, part...)
+		}
+		if i < 0 {
+			break
+		}
+		if !r.discard {
+			if u := parseEntry(string(r.line)); u != nil {
+				select {
+				case r.urls <- u:
+				default:
+				}
+			}
+		}
+		r.line = r.line[:0]
+		r.discard = false
+		p = p[i+1:]
+	}
+	return n, nil
+}
+
+func parseEntry(line string) *url.URL {
+	s, ok := strings.CutPrefix(strings.TrimSpace(line), "dsh web:")
+	if !ok {
+		return nil
+	}
+	u, err := url.Parse(strings.TrimSpace(s))
+	if err != nil || u.Scheme != "http" || u.Host != listenHost+":"+listenPort || u.User != nil || u.Fragment != "" || u.Opaque != "" || u.EscapedPath() != "" && u.EscapedPath() != "/" {
+		return nil
+	}
+	if u.RawQuery != "" {
+		q, err := url.ParseQuery(u.RawQuery)
+		if err != nil || len(q) != 1 || len(q["token"]) != 1 || len(q["token"][0]) == 0 || len(q["token"][0]) > 4096 {
+			return nil
+		}
+	}
+	u.Path = "/"
+	return u
+}
+
+func verifyWeb(ctx context.Context, entry *url.URL) error {
+	// No proxy, no external redirects, and never include the signed URL in
+	// diagnostic text. The authenticator is DSH, not the launcher.
+	transport := &http.Transport{DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: noRedirect, Timeout: 4 * time.Second}
+	fetch := func(target string, cookies []*http.Cookie) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", "text/html")
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		return client.Do(req)
+	}
+	res, err := fetch(entry.String(), nil)
+	if err != nil {
+		return errors.New("固定地址未通过 DSH Web 就绪检查")
+	}
+	res.Body.Close()
+	if entry.RawQuery == "" {
+		if res.StatusCode == http.StatusOK || res.StatusCode == http.StatusUnauthorized || res.StatusCode == http.StatusForbidden {
+			return nil
+		}
+		return fmt.Errorf("官方 Web 入口返回 HTTP %d", res.StatusCode)
+	}
+	redirect, locErr := res.Location()
+	cookies := res.Cookies()
+	if locErr != nil || redirect.String() != launch.Address || res.StatusCode != http.StatusSeeOther || len(cookies) == 0 {
+		return errors.New("官方 Web 登录入口未返回预期的本地会话")
+	}
+	page, err := fetch(launch.Address, cookies)
+	if err != nil {
+		return errors.New("未能读取登录后的官方 Web 页面")
+	}
+	page.Body.Close()
+	if page.StatusCode != http.StatusOK || !strings.HasPrefix(page.Header.Get("Content-Type"), "text/html") {
+		return fmt.Errorf("登录后的官方 Web 页面返回 HTTP %d", page.StatusCode)
+	}
+	return nil
+}
