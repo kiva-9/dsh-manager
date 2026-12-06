@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DSH 管理器 · 管理窗口</title>
+  <link rel="stylesheet" href="./app.css">
+  <script type="module" src="./app.js"></script>
+</head>
+<body class="desktop">
+  <main class="desktop-shell">
+    <header class="desktop-header">
+      <p class="product-name">DSH 管理器</p>
+      <h1>管理窗口</h1>
+    </header>
+
+    <section class="surface service" aria-labelledby="service-title">
+      <div class="service-top">
+        <div>
+          <h2 id="service-title">DSH Web</h2>
+          <div id="service-status" class="service-status" role="status" tabindex="-1">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="status-label">正在读取状态…</span>
+          </div>
+        </div>
+        <div class="service-actions" role="group" aria-label="DSH Web 服务操作">
+          <button class="primary" id="primary" data-action="primary" type="button" disabled>打开 DSH Web</button>
+          <div class="secondary-actions">
+            <button id="restart" data-action="restart" type="button" disabled>重启</button>
+            <button id="stop" data-action="stop" type="button" disabled>停止</button>
+          </div>
+        </div>
+      </div>
+      <dl class="service-facts">
+        <div class="address-fact">
+          <dt>本机地址</dt>
+          <dd><code id="address">—</code></dd>
+        </div>
+        <div>
+          <dt>已安装版本</dt>
+          <dd><code id="selected">—</code></dd>
+        </div>
+        <div>
+          <dt>运行版本</dt>
+          <dd><code id="active">—</code></dd>
+        </div>
+      </dl>
+    </section>
+
+    <div class="desktop-panels">
+      <section class="surface panel updates" aria-labelledby="updates-title">
+        <h2 id="updates-title">DSH Web 更新</h2>
+        <dl class="update-source">
+          <dt>更新来源</dt>
+          <dd>官方 npm <code>@deepseek-ai/dsh</code></dd>
+        </dl>
+        <div class="channel-field">
+          <label for="channel">更新渠道</label>
+          <select id="channel" disabled>
+            <option value="" disabled>—</option>
+            <option value="latest">Latest（默认）</option>
+            <option value="alpha">Alpha</option>
+            <option value="next">Next</option>
+          </select>
+        </div>
+        <dl class="candidate-field">
+          <dt>可用版本</dt>
+          <dd><code id="candidate">—</code></dd>
+        </dl>
+        <div class="update-actions">
+          <button id="check" data-action="check" type="button" disabled>检查更新</button>
+          <button class="accent" id="apply" data-action="apply" type="button" disabled>应用更新</button>
+        </div>
+      </section>
+
+      <section class="surface panel history" aria-labelledby="history-title">
+        <h2 id="history-title" tabindex="-1">历史版本</h2>
+        <ul id="history"></ul>
+        <p id="history-empty">等待状态读取…</p>
+        <template id="history-row">
+          <li class="history-row">
+            <div class="history-version"><code></code><span class="history-state" hidden></span></div>
+            <button data-action="rollback" type="button" disabled>回退</button>
+          </li>
+        </template>
+      </section>
+    </div>
+
+    <section class="surface panel updates" id="manager-update" aria-labelledby="manager-update-title">
+      <h2 id="manager-update-title">启动器更新</h2>
+      <dl class="manager-facts">
+        <div>
+          <dt>当前版本</dt>
+          <dd><code id="manager-version">—</code></dd>
+        </div>
+        <div>
+          <dt>更新渠道</dt>
+          <dd id="manager-channel">—</dd>
+        </div>
+        <div>
+          <dt>更新来源</dt>
+          <dd>GitHub Releases</dd>
+        </div>
+        <div>
+          <dt>可用版本</dt>
+          <dd><code id="manager-candidate">—</code></dd>
+        </div>
+      </dl>
+      <div class="feedback" id="manager-feedback" tabindex="-1">
+        <p class="feedback-error" id="manager-error" role="alert"></p>
+        <div class="feedback-status" role="status">
+          <span class="spinner" id="manager-spinner" aria-hidden="true" hidden></span>
+          <div><p id="manager-message">正在读取启动器更新状态…</p></div>
+        </div>
+      </div>
+      <div class="update-actions" role="group" aria-label="启动器更新操作">
+        <button id="manager-check" data-action="managerCheck" type="button" aria-label="检查启动器更新" disabled>检查更新</button>
+        <button class="accent" id="manager-download" data-action="managerDownload" type="button" disabled>下载更新</button>
+        <button class="accent" id="manager-restart" data-action="managerRestart" type="button" disabled>安装并重启</button>
+        <button data-action="managerReleases" type="button">查看 GitHub Releases</button>
+      </div>
+    </section>
+
+    <footer class="desktop-footer">
+      <div class="feedback">
+        <p class="feedback-error" id="feedback-error" role="alert"></p>
+        <div class="feedback-status" role="status">
+          <span class="spinner" id="spinner" aria-hidden="true" hidden></span>
+          <div><p id="activity"></p><p id="detail"></p></div>
+        </div>
+      </div>
+      <button class="quiet" id="quit" data-action="quit" type="button" disabled>退出管理器</button>
+    </footer>
+  </main>
+
+  <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2>
+      <p id="confirm-message"></p>
+      <div class="dialog-actions">
+        <button type="submit" value="cancel" autofocus>取消</button>
+        <button type="submit" value="confirm" class="primary" id="confirm-action"></button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

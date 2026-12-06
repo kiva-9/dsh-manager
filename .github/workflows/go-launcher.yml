@@ -1,0 +1,119 @@
+name: Go launcher
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+    inputs:
+      release_version:
+        description: Canonical release version to embed in both packages
+        type: string
+        default: ''
+      release_public_key:
+        description: Ed25519 public key to embed in both packages
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: ${{ matrix.platform }} candidate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            runner_arch: X64
+            platform: windows-x64
+            go_target: windows/amd64
+            cgo: '0'
+            signing: unsigned
+            notarization: not-applicable
+          - runner: macos-15
+            runner_arch: ARM64
+            platform: macos-arm64
+            go_target: darwin/arm64
+            cgo: '1'
+            signing: ad-hoc
+            notarization: not-attempted
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: ${{ matrix.cgo }}
+      DSH_UPDATE_BUILD_VERSION: ${{ inputs.release_version }}
+      DSH_UPDATE_PUBLIC_KEY: ${{ inputs.release_public_key }}
+      GOTOOLCHAIN: local
+      PLATFORM: ${{ matrix.platform }}
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: launcher
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: launcher/go.mod
+          cache-dependency-path: launcher/go.sum
+      - name: Verify selected commit and native toolchain
+        env:
+          EXPECTED_ARCH: ${{ matrix.runner_arch }}
+          EXPECTED_TARGET: ${{ matrix.go_target }}
+        run: |
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong source commit' }
+          if ($env:RUNNER_ARCH -ne $env:EXPECTED_ARCH -or ((go env GOOS GOARCH) -join '/') -ne $env:EXPECTED_TARGET) {
+            throw 'Wrong native build target'
+          }
+      - name: Test
+        run: go test -mod=readonly -tags production ./...
+      - name: Vet
+        run: go vet -mod=readonly -tags production ./...
+      - name: Package Windows GUI
+        if: runner.os == 'Windows'
+        run: ./scripts/package-windows.ps1
+      - name: Package ad-hoc-signed macOS app
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package-macos.sh
+      - name: Record package provenance
+        env:
+          RUNNER_LABEL: ${{ matrix.runner }}
+          GO_TARGET: ${{ matrix.go_target }}
+          SIGNING: ${{ matrix.signing }}
+          NOTARIZATION: ${{ matrix.notarization }}
+        run: |
+          $archive = "DSH-Manager-$env:PLATFORM.zip"
+          $hash = (Get-FileHash -LiteralPath "build/$archive" -Algorithm SHA256).Hash.ToLowerInvariant()
+          [ordered]@{
+            sourceCommit = $env:GITHUB_SHA
+            repository = $env:GITHUB_REPOSITORY
+            workflowRun = $env:GITHUB_RUN_ID
+            workflowRunAttempt = [int]$env:GITHUB_RUN_ATTEMPT
+            version = if ($env:DSH_UPDATE_BUILD_VERSION) { $env:DSH_UPDATE_BUILD_VERSION } else { 'dev' }
+            updatePublicKey = [string]$env:DSH_UPDATE_PUBLIC_KEY
+            archive = $archive
+            sha256 = $hash
+            platform = $env:PLATFORM
+            goTarget = $env:GO_TARGET
+            goVersion = go env GOVERSION
+            cgoEnabled = $env:CGO_ENABLED -eq '1'
+            runnerLabel = $env:RUNNER_LABEL
+            runnerImage = $env:ImageVersion
+            signing = $env:SIGNING
+            notarization = $env:NOTARIZATION
+          } | ConvertTo-Json | Set-Content -Encoding utf8 'build/package-provenance.json'
+      - name: Upload candidate package
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-manager-candidate-${{ matrix.platform }}
+          path: |
+            launcher/build/DSH-Manager-${{ matrix.platform }}.zip
+            launcher/build/package-provenance.json
+          if-no-files-found: error
+          overwrite: true # Allow reruns of this job within the same workflow run.
+          retention-days: 14

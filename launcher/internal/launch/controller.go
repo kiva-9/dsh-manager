@@ -1,0 +1,216 @@
+package launch
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Controller serializes user actions but never holds mu across I/O. The tray
+// can continue displaying the running version while npm prepares the target.
+type Controller struct {
+	mu                                  sync.Mutex
+	rt                                  Runtime
+	store                               Store
+	selected                            Selection
+	proc                                Process
+	active, candidate, activity, detail string
+	busy                                bool
+}
+
+func New(rt Runtime, store Store, selected Selection) *Controller {
+	return &Controller{rt: rt, store: store, selected: selected}
+}
+
+func (c *Controller) Snapshot() Snapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	running := c.proc != nil && c.proc.Alive()
+	active, detail := "", c.detail
+	if running {
+		active = c.active
+	} else if c.proc != nil && detail == "" && !c.busy {
+		detail = "DSH Web 已退出，可重新启动"
+	}
+	return Snapshot{Selected: c.selected.Version, Active: active, Candidate: c.candidate, Channel: c.selected.Channel,
+		Activity: c.activity, Detail: detail, Address: Address, History: slices.Clone(c.selected.History), Running: running, Busy: c.busy}
+}
+
+func (c *Controller) Primary() error {
+	return c.action("正在打开 DSH Web…", func(ctx context.Context) error {
+		if c.proc != nil && c.proc.Alive() {
+			return c.proc.Open()
+		}
+		version := c.selected.Version
+		if version == "" {
+			c.progress("正在查询官方 npm 渠道…")
+			target, err := c.rt.Resolve(ctx, c.selected.Channel)
+			if err != nil {
+				return err
+			}
+			version = target
+		}
+		if err := c.switchVersion(ctx, version); err != nil {
+			return err
+		}
+		return c.proc.Open()
+	})
+}
+
+func (c *Controller) Restart() error {
+	return c.action("正在准备重启…", func(ctx context.Context) error {
+		if c.selected.Version == "" {
+			return ErrNoSelection
+		}
+		// If persisting a previous switch failed, do not silently change versions.
+		version := c.selected.Version
+		if c.proc != nil && c.proc.Alive() {
+			version = c.active
+		}
+		return c.switchVersion(ctx, version)
+	})
+}
+
+func (c *Controller) Stop() error {
+	return c.action("正在等待 DSH Web 停止…", c.stop)
+}
+
+func (c *Controller) Check() error {
+	return c.action("正在检查官方 npm 渠道…", func(ctx context.Context) error {
+		target, err := c.rt.Resolve(ctx, c.selected.Channel)
+		if err != nil {
+			return err
+		}
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if target == c.selected.Version {
+			c.candidate = ""
+			c.detail = fmt.Sprintf("已是 %s 渠道的版本 %s", c.selected.Channel, target)
+		} else {
+			c.candidate = target
+			c.detail = fmt.Sprintf("%s 渠道提供 %s；确认后才切换", c.selected.Channel, target)
+		}
+		return nil
+	})
+}
+
+func (c *Controller) SetChannel(channel string) error {
+	return c.action("正在保存更新渠道…", func(context.Context) error {
+		if !IsChannel(channel) {
+			return errors.New("未知的 DSH 更新渠道")
+		}
+		selected := c.selected
+		selected.Channel = channel
+		if err := c.store.Save(selected); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.selected, c.candidate = selected, ""
+		c.detail = fmt.Sprintf("已切换到 %s 渠道；运行版本未变更", channel)
+		c.mu.Unlock()
+		return nil
+	})
+}
+
+func (c *Controller) Apply() error {
+	return c.action("正在准备切换版本…", func(ctx context.Context) error {
+		if c.candidate == "" {
+			return errors.New("没有已确认的目标版本，请先检查更新")
+		}
+		return c.switchVersion(ctx, c.candidate)
+	})
+}
+
+func (c *Controller) Rollback(version string) error {
+	return c.action("正在准备回退…", func(ctx context.Context) error {
+		if !slices.Contains(c.selected.History, version) {
+			return errors.New("该版本不在可回退历史中")
+		}
+		return c.switchVersion(ctx, version)
+	})
+}
+
+func (c *Controller) action(activity string, work func(context.Context) error) (err error) {
+	c.mu.Lock()
+	if c.busy {
+		c.mu.Unlock()
+		return ErrBusy
+	}
+	c.busy, c.activity, c.detail = true, activity, ""
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.busy, c.activity = false, ""
+		if err != nil {
+			c.detail = err.Error()
+		}
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	return work(ctx)
+}
+
+func (c *Controller) progress(text string) {
+	c.mu.Lock()
+	c.activity = text
+	c.mu.Unlock()
+}
+
+func (c *Controller) stop(ctx context.Context) error {
+	if c.proc != nil && c.proc.Alive() {
+		stopCtx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		if err := c.proc.Stop(stopCtx); err != nil {
+			return err
+		}
+	}
+	c.mu.Lock()
+	c.proc, c.active = nil, ""
+	c.mu.Unlock()
+	return nil
+}
+
+func (c *Controller) switchVersion(ctx context.Context, target string) error {
+	c.progress("正在准备官方 DSH " + target + "…")
+	pkg, err := c.rt.Prepare(ctx, target)
+	if err != nil {
+		return err
+	}
+	if pkg.Version != target {
+		return errors.New("已准备的版本与目标版本不符，未停止当前服务")
+	}
+	c.progress("正在等待当前 DSH Web 停止…")
+	if err := c.stop(ctx); err != nil {
+		return err
+	}
+	c.progress("正在启动 DSH " + target + "…")
+	startCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	p, err := c.rt.Start(startCtx, pkg)
+	if err != nil {
+		if c.selected.Version != "" {
+			return fmt.Errorf("启动 %s 失败，仍保留已选版本 %s：%w", target, c.selected.Version, err)
+		}
+		return fmt.Errorf("启动 %s 失败：%w", target, err)
+	}
+	c.mu.Lock()
+	c.proc, c.active = p, target
+	c.mu.Unlock()
+	if target != c.selected.Version {
+		selection := withVersion(c.selected, target)
+		if err := c.store.Save(selection); err != nil {
+			return fmt.Errorf("%s 已运行，但下次启动仍将使用原记录：%w", target, err)
+		}
+		c.mu.Lock()
+		c.selected = selection
+		if c.candidate == target {
+			c.candidate = ""
+		}
+		c.mu.Unlock()
+	}
+	return nil
+}

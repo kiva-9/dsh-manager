@@ -12,6 +12,7 @@ DerivedData/
 *.p12
 *.mobileprovision
 *.keychain
+DSH_UPDATE_PRIVATE_KEY.txt
 npm-debug.log*
 .local-state/
 .codex-attachments/

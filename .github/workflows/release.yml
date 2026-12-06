@@ -1,0 +1,248 @@
+name: Go launcher release candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      create_draft:
+        description: Create a draft prerelease with a signed update manifest (otherwise only upload workflow artifacts)
+        type: boolean
+        default: false
+      tag:
+        description: Unused release tag, e.g. v1.2.3-rc.1 (required only for a draft)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+env:
+  GOTOOLCHAIN: local
+
+jobs:
+  select:
+    name: Validate dispatch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      public_key: ${{ steps.release.outputs.public_key }}
+    steps:
+      - name: Check dispatch branch
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF" != refs/heads/main || "$DEFAULT_BRANCH" != main ]]; then
+            printf 'Dispatch this workflow from main, the default branch.\n' >&2
+            exit 1
+          fi
+          printf 'Selected source commit: %s\n' "$GITHUB_SHA"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: inputs.create_draft
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: inputs.create_draft
+        with:
+          go-version-file: launcher/go.mod
+          cache: false
+      - name: Select draft version and public key
+        id: release
+        if: inputs.create_draft
+        working-directory: launcher
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          DSH_UPDATE_BUILD_VERSION: ${{ inputs.tag }}
+          DSH_UPDATE_PUBLIC_KEY: ${{ vars.DSH_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REPOSITORY" != kiva-9/dsh-manager || "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            printf 'Drafts require the selected commit in kiva-9/dsh-manager.\n' >&2
+            exit 1
+          fi
+          go run -mod=readonly ./cmd/dsh-update validate-build
+          printf 'version=%s\npublic_key=%s\n' "$DSH_UPDATE_BUILD_VERSION" "$DSH_UPDATE_PUBLIC_KEY" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: select
+    uses: ./.github/workflows/go-launcher.yml
+    with:
+      release_version: ${{ needs.select.outputs.version }}
+      release_public_key: ${{ needs.select.outputs.public_key }}
+
+  aggregate:
+    needs: [select, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dsh-manager-candidate-*
+          path: incoming
+      - name: Verify both package hashes and build provenance
+        shell: bash
+        env:
+          BUILD_VERSION: ${{ needs.select.outputs.version || 'dev' }}
+          BUILD_PUBLIC_KEY: ${{ needs.select.outputs.public_key }}
+        run: |
+          set -euo pipefail
+          mkdir release
+          for platform in windows-x64 macos-arm64; do
+            dir="incoming/dsh-manager-candidate-$platform"
+            archive="DSH-Manager-$platform.zip"
+            provenance="$dir/package-provenance.json"
+            hash="$(sha256sum "$dir/$archive")"
+            if ! jq -e --arg sha "$GITHUB_SHA" --arg repo "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+              --arg platform "$platform" --arg archive "$archive" --arg hash "${hash%% *}" \
+              --arg version "$BUILD_VERSION" --arg key "$BUILD_PUBLIC_KEY" \
+              '.sourceCommit == $sha and .repository == $repo and .workflowRun == $run and
+               .platform == $platform and .archive == $archive and .sha256 == $hash and
+               .version == $version and .updatePublicKey == $key' "$provenance" > /dev/null; then
+              printf 'Package or build provenance mismatch for %s.\n' "$platform" >&2
+              exit 1
+            fi
+            cp -- "$dir/$archive" "release/$archive"
+            cp -- "$provenance" "incoming/$platform.json"
+          done
+          jq -s --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" \
+            --arg repository "$GITHUB_REPOSITORY" --arg run "$GITHUB_RUN_ID" \
+            --arg runUrl "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg version "$BUILD_VERSION" --arg key "$BUILD_PUBLIC_KEY" \
+            '{sourceCommit: $sha, sourceRef: $ref, repository: $repository, workflowRun: $run,
+              workflowRunUrl: $runUrl, version: $version, updatePublicKey: $key, packages: .}' \
+            incoming/windows-x64.json incoming/macos-arm64.json > release/build-provenance.json
+          cd release
+          sha256sum DSH-Manager-windows-x64.zip DSH-Manager-macos-arm64.zip build-provenance.json > SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-manager-release-candidate
+          path: release/
+          if-no-files-found: error
+          overwrite: true # Allow reruns of aggregation within the same workflow run.
+          retention-days: 14
+
+  draft:
+    needs: [select, aggregate]
+    if: inputs.create_draft && github.repository == 'kiva-9/dsh-manager' && github.ref == 'refs/heads/main' && github.event.repository.default_branch == 'main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: production
+    permissions:
+      contents: write
+    concurrency:
+      group: go-launcher-draft-${{ needs.select.outputs.version }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: launcher/go.mod
+          cache: false
+      - name: Build signer from the selected commit
+        working-directory: launcher
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          set -euo pipefail
+          if [[ "$(git rev-parse HEAD)" != "$GITHUB_SHA" ]]; then
+            printf 'Wrong signer source commit.\n' >&2
+            exit 1
+          fi
+          go build -mod=readonly -trimpath -o "$RUNNER_TEMP/dsh-update" ./cmd/dsh-update
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dsh-manager-release-candidate
+          path: release
+      - name: Verify draft provenance and extract Windows update executable
+        working-directory: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          BUILD_VERSION: ${{ needs.select.outputs.version }}
+          BUILD_PUBLIC_KEY: ${{ needs.select.outputs.public_key }}
+          DSH_UPDATE_PUBLIC_KEY: ${{ vars.DSH_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$DSH_UPDATE_PUBLIC_KEY" ]]; then
+            printf 'The DSH_UPDATE_PUBLIC_KEY repository variable is required.\n' >&2
+            exit 1
+          fi
+          if [[ -z "$RELEASE_TAG" || "$RELEASE_TAG" != "$BUILD_VERSION" || "$DSH_UPDATE_PUBLIC_KEY" != "$BUILD_PUBLIC_KEY" ]]; then
+            printf 'Draft version or public key differs from the build selection.\n' >&2
+            exit 1
+          fi
+          if ! sha256sum DSH-Manager-windows-x64.zip DSH-Manager-macos-arm64.zip build-provenance.json | cmp -- - SHA256SUMS.txt; then
+            printf 'Candidate checksums do not match the downloaded files.\n' >&2
+            exit 1
+          fi
+          if ! jq -e --arg sha "$GITHUB_SHA" --arg ref "$GITHUB_REF" --arg repo "$GITHUB_REPOSITORY" \
+            --arg run "$GITHUB_RUN_ID" --arg version "$RELEASE_TAG" --arg key "$BUILD_PUBLIC_KEY" \
+            '.sourceCommit == $sha and .sourceRef == $ref and .repository == $repo and .workflowRun == $run and
+             .version == $version and .updatePublicKey == $key and
+             ([.packages[].platform] | sort) == ["macos-arm64", "windows-x64"] and
+             all(.packages[]; .sourceCommit == $sha and .repository == $repo and .workflowRun == $run and
+                              .version == $version and .updatePublicKey == $key)' build-provenance.json > /dev/null; then
+            printf 'Candidate provenance does not match the draft selection.\n' >&2
+            exit 1
+          fi
+          for platform in windows-x64 macos-arm64; do
+            archive="DSH-Manager-$platform.zip"
+            hash="$(sha256sum "$archive")"
+            if ! jq -e --arg p "$platform" --arg a "$archive" --arg h "${hash%% *}" \
+              '.packages[] | select(.platform == $p) | .archive == $a and .sha256 == $h' build-provenance.json > /dev/null; then
+              printf 'Candidate archive does not match provenance for %s.\n' "$platform" >&2
+              exit 1
+            fi
+          done
+          windows_zip=DSH-Manager-windows-x64.zip
+          entries="$(unzip -Z -1 "$windows_zip")"
+          if [[ "$(grep -Fxc -- DSHManager.exe <<< "$entries" || true)" != 1 ]]; then
+            printf 'Expected exactly one DSHManager.exe at the root of the Windows installer ZIP.\n' >&2
+            exit 1
+          fi
+          unzip -p "$windows_zip" DSHManager.exe > DSH-Manager-update-windows-x64.exe
+          test -s DSH-Manager-update-windows-x64.exe
+      - name: Sign app-update manifest
+        working-directory: release
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ needs.select.outputs.version }}
+          DSH_UPDATE_PUBLIC_KEY: ${{ needs.select.outputs.public_key }}
+          DSH_UPDATE_PRIVATE_KEY: ${{ secrets.DSH_UPDATE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          "$RUNNER_TEMP/dsh-update" sign -tag "$RELEASE_TAG" -dir .
+      - name: Checksum signed release assets
+        working-directory: release
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum DSH-Manager-windows-x64.zip DSH-Manager-update-windows-x64.exe \
+            DSH-Manager-macos-arm64.zip dsh-manager-update.json build-provenance.json > SHA256SUMS.txt
+      - name: Create draft prerelease
+        working-directory: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.select.outputs.version }}
+        run: |
+          set -euo pipefail
+          releases="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')"
+          refs="$(gh api --paginate "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" --jq '.[].ref')"
+          if grep -Fxq -- "$RELEASE_TAG" <<< "$releases" || grep -Fxq -- "refs/tags/$RELEASE_TAG" <<< "$refs"; then
+            printf 'Release or tag already exists: %s\n' "$RELEASE_TAG" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            DSH-Manager-windows-x64.zip DSH-Manager-update-windows-x64.exe DSH-Manager-macos-arm64.zip \
+            dsh-manager-update.json SHA256SUMS.txt build-provenance.json \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft --prerelease \
+            --title "DSH Manager $RELEASE_TAG" \
+            --notes "Candidate from $GITHUB_SHA. Windows is unsigned. macOS is ad-hoc signed only and is not notarized."

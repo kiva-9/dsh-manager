@@ -1,35 +1,48 @@
-# 构建、验收与发行
+# 构建与发版
 
-## 本机
+## 本地候选包
 
-使用 Apple Silicon Mac、macOS 14 或更高版本及 Swift 6.2 工具链。完整 Xcode 可运行全部 Swift Testing / XCTest。仅安装 Command Line Tools 也可构建 app，运行 helper 进程测试、Manager 自更新夹具和 SwiftUI 渲染。
+需要 Go 1.26 或更新版本。打包不需要调用 DSH/npm；运行官方 DSH 或执行隔离验证才需要 Node/npm。请在仓库根目录运行对应平台的脚本。
 
-```sh
-sh Scripts/run-tests.sh
-sh Scripts/assemble-app.sh
-sh Scripts/package-release.sh
-sh Scripts/verify-candidate.sh build/dist
+Windows 11 x64（打包 GUI，运行时需要 WebView2）：
+
+```powershell
+powershell -NoProfile -File launcher/scripts/package-windows.ps1
 ```
 
-输出包括 ARM64 app、DMG、ZIP、SHA256SUMS、SBOM 和构建来源。默认 Manager 版本为 2.0.0。需要时可设置 `MARKETING_VERSION`、`BUILD_NUMBER`、`GIT_COMMIT` 和 `SOURCE_DIRTY`。本机未配置签名身份时使用 ad-hoc 签名。
-
-真实 npm 场景每次创建新的私有临时根，使用测试钥匙串实现和真实 helper。成功后清理测试服务和目录。检查默认浏览器接收动作时，会在系统默认浏览器打开一次本次测试的官方页面。
+Apple Silicon Mac（需要 Xcode Command Line Tools 和 CGO）：
 
 ```sh
-.build/release/dsh-smoke live --open-browser
-.build/release/dsh-smoke self-update
+bash launcher/scripts/package-macos.sh
 ```
 
-手工调试可运行 `DSHMANAGER_STATE_ROOT="$PWD/.local-state" build/DSHManager.app/Contents/MacOS/DSHManager`。隔离根模式避免为真实应用更改系统登录项或发通知。
+两端原生包写到 `launcher/build/`。Windows ZIP 包含 `DSHManager.exe`，macOS ZIP 包含 `DSH Manager.app`，均带依赖许可。默认本地包和普通 CI 候选不内置更新公钥，不允许应用内替换。
+
+## 一次性配置 GitHub 更新签名
+
+在仓库根目录运行以下命令，将密钥生成在 Git 仓库之外的新目录。不要把私钥提交、粘贴到聊天或打印到日志。
+
+```powershell
+go -C launcher run ./cmd/dsh-update keygen -dir "$HOME/.dsh-manager-update-keys"
+```
+
+- 将 `DSH_UPDATE_PUBLIC_KEY.txt` 中的 Base64 公钥放进 **仓库级 Actions Variable** `DSH_UPDATE_PUBLIC_KEY`。发布版会把这个公钥编译进程序。
+- 将 `DSH_UPDATE_PRIVATE_KEY.txt` 中的 Base64 私钥种子放进 **`production` 环境的 Actions Secret** `DSH_UPDATE_PRIVATE_KEY`。它只在签名步骤使用，应离线备份。建议给 `production` 环境加默认分支限制和审核人。
+- 一条升级路径必须继续使用同一个信任公钥；换钥匙后，旧客户端不会信任新签名。未内置公钥的旧包也不会自动信任仓库上的新公钥，需要手动安装首个带公钥的发布版。
 
 ## GitHub Actions
 
-| 工作流 | 触发与产物 |
-| --- | --- |
-| PR | Pull request 触发。Apple Silicon runner 编译、运行测试及渲染，组装并上传测试 app 与安装包。 |
-| Candidate | main 收到提交或手动启动。构建、测试、打包并核对候选包，保存候选安装包和证据。 |
-| Publish | 手工指定版本、tag 和已通过的候选 run/artifact。验证候选来源及提交，使用 production 环境签名和公证，再发布 GitHub Release。 |
+| 工作流 | 触发 | 结果 |
+| --- | --- | --- |
+| [Go launcher](../.github/workflows/go-launcher.yml) | PR、`main` 提交、被发版工作流调用 | 两端 runner 分别测试、静态检查和打包。上传 Windows x64 和 macOS ARM64 ZIP，不发布 Release。 |
+| [Go launcher release candidate](../.github/workflows/release.yml) | 从默认分支手动执行 | 从同一提交重新构建，核对两个平台的来源和校验值，汇总候选包。可选生成带签名更新资产的预发行草稿。 |
 
-Publish 需要 `SIGNING_IDENTITY`、`BUILD_CERTIFICATE_BASE64`、`BUILD_CERTIFICATE_PASSWORD`、`APPLE_ID`、`APPLE_APP_SPECIFIC_PASSWORD` 和 `APPLE_TEAM_ID`。这些值由 Actions secrets 提供。PR 和候选工作流可以使用 ad-hoc 签名独立执行。
+只打包时保持 `create_draft` 关闭，无需签名配置，也不会创建 Release。要发给带更新公钥的用户，启用 `create_draft`，填写尚未使用的版本 tag（如 `v0.1.0-rc.1`）。工作流把 tag 和公钥嵌入两端原生包并核对构建来源；再在 `production` 环境签署 `dsh-manager-update.json`，附上从 Windows ZIP 原样提取的更新 EXE、macOS 应用 ZIP 和 SHA-256 清单。私钥不传给构建任务。
 
-Manager 自更新默认查询本仓库 Release，供下载的是 ARM64 ZIP 及对应校验信息。定制构建可设置 `DSH_MANAGER_GITHUB_REPOSITORY` 或 `DSH_MANAGER_UPDATE_FEED_URL`。切换 DSH 的 npm 渠道不会改变 Manager 的更新来源。
+生成的是**预发行草稿**，客户端看不到草稿。维护者复核并公开发布后，已安装的签名更新版才会看到它。发布正式 tag 时，取消 GitHub Release 的预发行标记；正式版只接受比自己更新的正式发布，预发行版也可接收更高版本的预发行。
+
+## 更新安装与平台签名
+
+主窗口的「启动器更新」检查 GitHub Releases。下载并验证更新时不会停止当前 DSH；确认「安装并重启」后，若 DSH 正在运行，会先在安全停机后替换并重启 Manager。该操作不改变 DSH/npm 版本、不替换官方 Desktop，也不恢复用户数据。更新后可以按需再启动 DSH Web。
+
+Ed25519 的更新签名与平台代码签名是两套机制。当前 Windows 包未做 Authenticode 签名，macOS 为 ad-hoc 签名、未做 Developer ID 签名或公证；不能把更新包验签当成 SmartScreen 或 Gatekeeper 认证。安装目录必须允许当前用户写入。验证失败时不会用未验证的版本替换现有应用。
