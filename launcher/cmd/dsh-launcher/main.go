@@ -11,9 +11,13 @@ import (
 	"github.com/kiva-9/dsh-manager/launcher/internal/desktop"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 	"github.com/kiva-9/dsh-manager/launcher/internal/official"
+	"github.com/wailsapp/wails/v3/pkg/updater"
 )
 
 func main() {
+	// The Wails replacement helper starts while the old application still
+	// owns the manager lock. Handle helper mode before acquiring that lock.
+	updater.HandleHelperMode()
 	workspace := flag.String("workspace", "", "DSH Web initial working directory; defaults to the user's home")
 	flag.Parse()
 	if err := run(*workspace); err != nil {

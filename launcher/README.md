@@ -32,7 +32,7 @@ macOS Apple Silicon（需要 Xcode Command Line Tools，CGO 开启）：
 bash scripts/package-macos.sh
 ```
 
-候选包不用于正式分发：Windows 未做 Authenticode 签名，macOS 仅 ad-hoc 签名、未公证。两端打包及 GitHub 预发行草稿流程见[构建与发版](../docs/BUILD-RELEASE.md)。启动器自身的应用内更新尚未接通，和 DSH 的 npm 更新是两条独立渠道。
+候选包不用于正式分发：Windows 未做 Authenticode 签名，macOS 仅 ad-hoc 签名、未公证。两端打包、GitHub 更新签名和预发行草稿见[构建与发版](../docs/BUILD-RELEASE.md)。安装了带公钥的发布版后，可在主窗口的「启动器更新」区升级 Manager；「DSH Web 更新」仍只更新 npm 程序。
 
 ## 隔离验证
 

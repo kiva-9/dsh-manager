@@ -206,7 +206,7 @@ button:disabled, select:disabled { opacity: .56; }
   padding-top: var(--s-12);
 }
 
-.service-facts dt, .update-source dt, .candidate-field dt, .channel-field label {
+.service-facts dt, .manager-facts dt, .update-source dt, .candidate-field dt, .channel-field label {
   color: var(--muted);
   font-size: var(--text-small);
 }
@@ -240,6 +240,14 @@ button:disabled, select:disabled { opacity: .56; }
 .update-source code { color: var(--muted); }
 .channel-field select { width: 100%; max-width: 192px; }
 .update-actions { display: flex; flex-wrap: wrap; gap: var(--s-8); margin-top: var(--s-4); }
+
+.manager-facts {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--s-12);
+}
+
+.manager-facts dd { overflow-wrap: anywhere; }
 
 .history ul { padding: 0; list-style: none; }
 
@@ -393,7 +401,7 @@ dialog p { margin-top: var(--s-8); white-space: pre-wrap; overflow-wrap: anywher
 }
 
 @media (max-width: 420px) {
-  .desktop .service-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .desktop .service-facts, .manager-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .desktop .address-fact { grid-column: 1 / -1; }
   .service-top { grid-template-columns: minmax(0, 1fr); }
   .desktop .service-actions { width: 100%; }

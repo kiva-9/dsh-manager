@@ -23,6 +23,8 @@ The manager prepares and verifies the exact target package before stopping its o
 
 The managed Web instance uses the official Web profile and data paths. Official DSH Desktop keeps its own profile, and your existing `dsh` command is not replaced. If you used a previous manager with an isolated data directory, exit it before starting this one. Existing legacy data is left in place and is not migrated automatically.
 
-The Go implementation and developer instructions are in [launcher/](launcher/README.md). Manager releases and DSH npm updates are separate.
+The main window has a separate **launcher updates** section for signed Manager updates from GitHub Releases. Builds without an embedded update public key require a one-time manual upgrade. This does not change the selected DSH npm version.
+
+The Go implementation and developer instructions are in [launcher/](launcher/README.md).
 
 [MIT](LICENSE)

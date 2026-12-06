@@ -49,7 +49,7 @@
 
     <div class="desktop-panels">
       <section class="surface panel updates" aria-labelledby="updates-title">
-        <h2 id="updates-title">版本更新</h2>
+        <h2 id="updates-title">DSH Web 更新</h2>
         <dl class="update-source">
           <dt>更新来源</dt>
           <dd>官方 npm <code>@deepseek-ai/dsh</code></dd>
@@ -85,6 +85,41 @@
         </template>
       </section>
     </div>
+
+    <section class="surface panel updates" id="manager-update" aria-labelledby="manager-update-title">
+      <h2 id="manager-update-title">启动器更新</h2>
+      <dl class="manager-facts">
+        <div>
+          <dt>当前版本</dt>
+          <dd><code id="manager-version">—</code></dd>
+        </div>
+        <div>
+          <dt>更新渠道</dt>
+          <dd id="manager-channel">—</dd>
+        </div>
+        <div>
+          <dt>更新来源</dt>
+          <dd>GitHub Releases</dd>
+        </div>
+        <div>
+          <dt>可用版本</dt>
+          <dd><code id="manager-candidate">—</code></dd>
+        </div>
+      </dl>
+      <div class="feedback" id="manager-feedback" tabindex="-1">
+        <p class="feedback-error" id="manager-error" role="alert"></p>
+        <div class="feedback-status" role="status">
+          <span class="spinner" id="manager-spinner" aria-hidden="true" hidden></span>
+          <div><p id="manager-message">正在读取启动器更新状态…</p></div>
+        </div>
+      </div>
+      <div class="update-actions" role="group" aria-label="启动器更新操作">
+        <button id="manager-check" data-action="managerCheck" type="button" aria-label="检查启动器更新" disabled>检查更新</button>
+        <button class="accent" id="manager-download" data-action="managerDownload" type="button" disabled>下载更新</button>
+        <button class="accent" id="manager-restart" data-action="managerRestart" type="button" disabled>安装并重启</button>
+        <button data-action="managerReleases" type="button">查看 GitHub Releases</button>
+      </div>
+    </section>
 
     <footer class="desktop-footer">
       <div class="feedback">

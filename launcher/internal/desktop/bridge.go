@@ -5,6 +5,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/kiva-9/dsh-manager/launcher/internal/appupdate"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 )
 
@@ -27,9 +28,27 @@ type Bridge struct {
 	closing                  bool
 	showMain, hideTray, quit func()
 	copyAddress              func(string) bool
+	manager                  managerUpdater
+	openReleases             func() error
+	allowUpdateExit          func(bool)
 }
 
-func (b *Bridge) Snapshot() launch.Snapshot { return b.controller.Snapshot() }
+type managerUpdater interface {
+	Status() appupdate.Status
+	Check() error
+	Download(string) error
+	Restart(string, func() error) error
+}
+
+func (b *Bridge) Snapshot() launch.Snapshot {
+	s := b.controller.Snapshot()
+	if !s.Busy && b.manager != nil {
+		if update := b.manager.Status(); update.Busy {
+			s.Busy, s.Activity = true, update.Message
+		}
+	}
+	return s
+}
 
 // Dispatch checks the view's displayed target after confirmation. A channel
 // change or an operation in the other window must not retarget a click.

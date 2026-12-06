@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/kiva-9/dsh-manager/launcher/internal/appupdate"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -34,6 +35,7 @@ func Run(c *launch.Controller, stateDir string) error {
 	bridge := &Bridge{controller: c}
 	var allowQuit, quitPrompt atomic.Bool
 	var requestQuit func()
+	var manager *appupdate.Manager
 	app := application.New(application.Options{
 		Name: appName, Description: "官方 DSH Web 的桌面启动器", Icon: mark(false),
 		Services: []application.Service{application.NewService(bridge)},
@@ -44,7 +46,7 @@ func Run(c *launch.Controller, stateDir string) error {
 			if allowQuit.Load() {
 				return true
 			}
-			snapshot := c.Snapshot()
+			snapshot := bridge.Snapshot()
 			if !snapshot.Running && !snapshot.Busy {
 				return true
 			}
@@ -54,6 +56,9 @@ func Run(c *launch.Controller, stateDir string) error {
 			return false
 		},
 		OnShutdown: func() {
+			if manager != nil {
+				manager.Close()
+			}
 			if c.Snapshot().Running {
 				if err := c.Stop(); err != nil {
 					log.Printf("DSH shutdown: %v", err)
@@ -61,8 +66,12 @@ func Run(c *launch.Controller, stateDir string) error {
 			}
 		},
 	})
+	manager = appupdate.New(app.Updater)
+	bridge.manager = manager
+	bridge.allowUpdateExit = allowQuit.Store
+	bridge.openReleases = func() error { return app.Browser.OpenURL(appupdate.ReleasesURL) }
 	main := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "manager", Title: appName, URL: "/index.html", Width: 860, Height: 692,
+		Name: "manager", Title: appName, URL: "/index.html", Width: 860, Height: 768,
 		MinWidth: 650, MinHeight: 500, InitialPosition: application.WindowCentered, DefaultContextMenuDisabled: true,
 	})
 	popover := app.Window.NewWithOptions(application.WebviewWindowOptions{
@@ -107,7 +116,7 @@ func Run(c *launch.Controller, stateDir string) error {
 		if !quitPrompt.CompareAndSwap(false, true) {
 			return
 		}
-		state := c.Snapshot()
+		state := bridge.Snapshot()
 		finish := func() {
 			defer quitPrompt.Store(false)
 			if err := bridge.Dispatch("quit", "", state.Active); err != nil {

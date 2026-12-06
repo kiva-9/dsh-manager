@@ -5,6 +5,7 @@ go 1.26.0
 require (
 	github.com/gofrs/flock v0.13.0
 	github.com/wailsapp/wails/v3 v3.1.0
+	golang.org/x/mod v0.41.0
 	golang.org/x/sys v0.48.0
 )
 

@@ -14,9 +14,15 @@
 
 [固定端口的完整测试条件](WEB-LAUNCHER.md) · [主窗口实拍](images/windows-main.png) · [托盘小窗实拍](images/windows-tray.png)
 
+## 启动器自身更新
+
+- 签名测试覆盖版本与资产绑定、清单改动、错误公钥、倒退版本及不完整下载。暂存后撤回或替换发布资产、或未确认 DSH 停止时，不交给替换助手。
+- Windows 在临时测试程序上用一次性密钥实测了 Wails 验签、替换本地旧程序及重启新程序；校验了替换后的字节和新程序启动。未替换真实安装。
+- Windows 主窗口用临时公钥实测了 GitHub Releases 检查入口，并正确显示当前没有可用的已签名版本；检查未安装或启动 DSH。使用生产密钥的真实 GitHub 发版、升级与 macOS 原生替换尚未运行。
+
 ## macOS 与发行边界
 
 - Apple Silicon 是打包目标；Go 后端交叉编译不代表已在 macOS 原生窗口实测。本轮不增加本地 macOS 实机验收。
 - GitHub 候选构建与本机运行是独立结果。构建成功不代表操作系统信任测试已完成。
-- Windows 候选没有 Authenticode 签名；macOS 候选为 ad-hoc 签名，未做 Developer ID 公证。正式签名和应用内 Manager 自更新不在当前验证结论内。
+- Windows 候选没有 Authenticode 签名；macOS 候选为 ad-hoc 签名，未做 Developer ID 公证。操作系统正式签名不在当前验证结论内。
 - 未使用真实账户或活跃 Agent 任务测试优雅停止；不宣称任务可无损中断，也不宣称所有上游 DSH 版本均兼容。

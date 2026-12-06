@@ -8,6 +8,14 @@ try {
         throw 'Packaging requires a Windows x64 Go target.'
     }
 
+    $linkerFlags = '-H=windowsgui'
+    if ($env:DSH_UPDATE_BUILD_VERSION -or $env:DSH_UPDATE_PUBLIC_KEY) {
+        go run -mod=readonly ./cmd/dsh-update validate-build
+        if ($LASTEXITCODE -ne 0) { throw 'Invalid app-update build configuration.' }
+        $updatePackage = 'github.com/kiva-9/dsh-manager/launcher/internal/appupdate'
+        $linkerFlags += " -X $updatePackage.BuildVersion=$env:DSH_UPDATE_BUILD_VERSION -X $updatePackage.BuildPublicKey=$env:DSH_UPDATE_PUBLIC_KEY"
+    }
+
     # Use Git for Windows Bash, not the WSL launcher on some Windows PATHs.
     $gitExec = git --exec-path
     if ($LASTEXITCODE -ne 0) { throw 'Git for Windows is required.' }
@@ -24,7 +32,7 @@ try {
         $exe = Join-Path $stage 'DSHManager.exe'
         $licenses = Join-Path $stage 'Licenses'
         $zip = Join-Path $stage 'DSH-Manager-windows-x64.zip'
-        go build -mod=readonly -tags production -trimpath -ldflags=-H=windowsgui -o $exe ./cmd/dsh-launcher
+        go build -mod=readonly -tags production -trimpath -ldflags $linkerFlags -o $exe ./cmd/dsh-launcher
         if ($LASTEXITCODE -ne 0) { throw 'Windows GUI build failed.' }
         & $bash 'scripts/collect-licenses.sh' ($licenses -replace '\\', '/')
         if ($LASTEXITCODE -ne 0) { throw 'Collecting licenses failed.' }

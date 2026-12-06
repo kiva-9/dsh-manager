@@ -5,6 +5,15 @@ on:
   push:
     branches: [main]
   workflow_call:
+    inputs:
+      release_version:
+        description: Canonical release version to embed in both packages
+        type: string
+        default: ''
+      release_public_key:
+        description: Ed25519 public key to embed in both packages
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -34,6 +43,8 @@ jobs:
     timeout-minutes: 20
     env:
       CGO_ENABLED: ${{ matrix.cgo }}
+      DSH_UPDATE_BUILD_VERSION: ${{ inputs.release_version }}
+      DSH_UPDATE_PUBLIC_KEY: ${{ inputs.release_public_key }}
       GOTOOLCHAIN: local
       PLATFORM: ${{ matrix.platform }}
     defaults:
@@ -83,6 +94,8 @@ jobs:
             repository = $env:GITHUB_REPOSITORY
             workflowRun = $env:GITHUB_RUN_ID
             workflowRunAttempt = [int]$env:GITHUB_RUN_ATTEMPT
+            version = if ($env:DSH_UPDATE_BUILD_VERSION) { $env:DSH_UPDATE_BUILD_VERSION } else { 'dev' }
+            updatePublicKey = [string]$env:DSH_UPDATE_PUBLIC_KEY
             archive = $archive
             sha256 = $hash
             platform = $env:PLATFORM

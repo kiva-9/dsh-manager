@@ -27,6 +27,8 @@ DSH Manager 是官方 DeepSeek Harness Web（`dsh web`）的轻量桌面启动�
 
 **回退只换 DSH 程序，不恢复旧数据。** DSH Web 仍使用官方数据路径与 Web Profile，官方 Desktop 按原设计使用自己的 Profile。Manager 不覆盖系统已有的 `dsh` 命令，也不处理官方账户、会话、Agent 或工具权限。
 
+主窗口另有「启动器更新」，通过 GitHub Releases 检查、下载和安装带签名的 Manager 更新。旧包若未内置更新公钥，需要手动安装一次带公钥的版本；之后不必手动替换每个新版。详见[构建与发版](docs/BUILD-RELEASE.md)。
+
 从旧版换过来时，请先退出旧启动器。曾由旧版独立管理的数据不会自动迁移，安装或卸载新版不会清理旧目录。
 
 ## 开发
