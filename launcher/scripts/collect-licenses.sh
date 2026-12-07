@@ -5,9 +5,10 @@ mkdir -p -- "$1"
 out="$(cd -- "$1" && pwd)"
 cd -- "$(dirname -- "$0")/.."
 
-# License only the Go modules actually linked for this build target. The
-# user's npm installs DSH separately, outside the launcher artifact.
+# Include bundled assets and the Go modules linked for this build target.
+# The user's npm installs DSH separately.
 cp -- ../LICENSE "$out/DSH-Manager.txt"
+cp -- Res/Lexend-OFL.txt "$out/Lexend-OFL.txt"
 goroot="$(go env GOROOT | tr '\\' '/')"
 cp -- "$goroot/LICENSE" "$out/Go.txt"
 if [[ -f "$goroot/PATENTS" ]]; then cp -- "$goroot/PATENTS" "$out/Go-PATENTS.txt"; fi

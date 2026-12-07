@@ -9,8 +9,11 @@
 </head>
 <body class="tray">
   <header class="tray-header">
-    <h1>DSH Web</h1>
-    <button class="quiet tray-close" data-action="hideTray" type="button" aria-label="关闭托盘面板" title="关闭托盘面板">×</button>
+    <div class="brand">
+      <img src="./mark.png" alt="" width="26" height="26">
+      <h1>DSH Web</h1>
+    </div>
+    <button class="quiet tray-close" data-action="hideTray" type="button" aria-label="关闭速览" title="关闭速览">×</button>
   </header>
 
   <main class="tray-body">
@@ -20,6 +23,16 @@
         <span id="status-label">正在读取状态…</span>
       </div>
       <dl class="service-facts">
+        <div class="address-fact">
+          <dt>本机地址</dt>
+          <dd class="endpoint">
+            <code id="address">—</code>
+            <button class="quiet copy-address" data-action="copyAddress" type="button" aria-label="复制本机地址" title="复制本机地址" disabled>
+              <span class="copy-icon" aria-hidden="true"></span>
+            </button>
+            <span class="visually-hidden" id="copy-feedback" role="status"></span>
+          </dd>
+        </div>
         <div>
           <dt>已安装版本</dt>
           <dd><code id="selected">—</code></dd>
@@ -28,13 +41,11 @@
           <dt>运行版本</dt>
           <dd><code id="active">—</code></dd>
         </div>
-        <div class="address-fact">
-          <dt>本机地址</dt>
-          <dd><code id="address">—</code></dd>
-        </div>
       </dl>
       <div class="service-actions" role="group" aria-label="DSH Web 服务操作">
-        <button class="primary" id="primary" data-action="primary" type="button" disabled>打开 DSH Web</button>
+        <button class="primary launch" id="primary" data-action="primary" type="button" disabled>
+          <span id="primary-label">打开 DSH Web</span><span aria-hidden="true">↗</span>
+        </button>
         <button id="restart" data-action="restart" type="button" disabled>重启</button>
         <button id="stop" data-action="stop" type="button" disabled>停止</button>
       </div>
@@ -49,7 +60,7 @@
       <button class="accent" id="apply" data-action="apply" type="button" hidden disabled>应用更新</button>
     </section>
 
-    <div class="feedback">
+    <div class="feedback service-feedback" id="service-feedback">
       <p class="feedback-error" id="feedback-error" role="alert"></p>
       <div class="feedback-status" role="status">
         <span class="spinner" id="spinner" aria-hidden="true" hidden></span>
@@ -59,7 +70,7 @@
   </main>
 
   <footer class="tray-footer">
-    <button data-action="showMain" type="button">打开管理窗口</button>
+    <button class="quiet tray-open" data-action="showMain" type="button">打开管理窗口<span aria-hidden="true">→</span></button>
   </footer>
 
   <dialog id="confirm-dialog" aria-labelledby="confirm-title" aria-describedby="confirm-message">

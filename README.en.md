@@ -19,7 +19,7 @@ The service listens on **`http://127.0.0.1:43827/`**. After a restart, refresh t
 
 ## Version changes and data
 
-The manager prepares and verifies the exact target package before stopping its own Web process. It remembers up to three previously running versions. A rollback switches the program, not your sessions, configuration, agents, or credentials.
+The manager prepares and verifies the exact target package before stopping its own Web process. It retains one previously running version by default. You can set the rollback history limit to 1–10 in the main window. A rollback switches the program version and continues using your current DSH data.
 
 The managed Web instance uses the official Web profile and data paths. Official DSH Desktop keeps its own profile, and your existing `dsh` command is not replaced. If you used a previous manager with an isolated data directory, exit it before starting this one. Existing legacy data is left in place and is not migrated automatically.
 

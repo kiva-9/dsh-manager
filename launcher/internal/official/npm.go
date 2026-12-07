@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 )
 
@@ -26,6 +27,7 @@ const packageName = "@deepseek-ai/dsh"
 type Runtime struct {
 	StateDir, Workspace string
 	OpenURL             func(string) error
+	Log                 *diagnostics.Log
 }
 
 func (r Runtime) Resolve(ctx context.Context, channel string) (string, error) {

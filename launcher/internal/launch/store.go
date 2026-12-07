@@ -17,7 +17,7 @@ type FileStore struct{ Directory string }
 func (s FileStore) Load() (Selection, error) {
 	file, err := os.Open(filepath.Join(s.Directory, "selection.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		return Selection{Channel: "latest"}, nil
+		return Selection{Channel: "latest", HistoryLimit: DefaultHistoryLimit}, nil
 	}
 	if err != nil {
 		return Selection{}, fmt.Errorf("无法读取版本记录：%w", err)
@@ -64,7 +64,15 @@ func (s FileStore) Save(selection Selection) error {
 }
 
 func validSelection(s Selection) bool {
-	if !IsChannel(s.Channel) || s.Version != "" && !IsVersion(s.Version) || len(s.History) > 3 || s.Version == "" && len(s.History) > 0 {
+	// Legacy records could contain up to three entries without a configured limit.
+	// Raising the limit before the next switch can still make those entries available.
+	storedLimit := s.HistoryLimit
+	if storedLimit == 0 {
+		storedLimit = 3
+	}
+	if storedLimit < DefaultHistoryLimit || storedLimit > MaxHistoryLimit ||
+		!IsChannel(s.Channel) || s.Version != "" && !IsVersion(s.Version) ||
+		len(s.History) > storedLimit || s.Version == "" && len(s.History) > 0 {
 		return false
 	}
 	seen := map[string]bool{s.Version: true}
@@ -78,10 +86,10 @@ func validSelection(s Selection) bool {
 }
 
 func withVersion(old Selection, next string) Selection {
-	newState := Selection{Channel: old.Channel, Version: next}
+	newState := Selection{Channel: old.Channel, Version: next, HistoryLimit: old.historyLimit()}
 	seen := map[string]bool{"": true, next: true}
 	for _, version := range append([]string{old.Version}, old.History...) {
-		if !seen[version] && len(newState.History) < 3 {
+		if !seen[version] && len(newState.History) < newState.HistoryLimit {
 			newState.History = append(newState.History, version)
 			seen[version] = true
 		}

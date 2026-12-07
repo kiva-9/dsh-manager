@@ -3,9 +3,11 @@ package desktop
 import (
 	"errors"
 	"slices"
+	"strconv"
 	"sync"
 
 	"github.com/kiva-9/dsh-manager/launcher/internal/appupdate"
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 )
 
@@ -17,6 +19,7 @@ type controller interface {
 	Check() error
 	Apply() error
 	SetChannel(string) error
+	SetHistoryLimit(int) error
 	Rollback(string) error
 }
 
@@ -27,7 +30,8 @@ type Bridge struct {
 	operation                sync.Mutex
 	closing                  bool
 	showMain, hideTray, quit func()
-	copyAddress              func(string) bool
+	copyText                 func(string) bool
+	logs                     *diagnostics.Logs
 	manager                  managerUpdater
 	openReleases             func() error
 	allowUpdateExit          func(bool)
@@ -61,7 +65,7 @@ func (b *Bridge) Dispatch(action, target, expectedActive string) error {
 		b.hideTray()
 		return nil
 	case "copyAddress":
-		if !b.copyAddress(launch.Address) {
+		if !b.copyText(launch.Address) {
 			return errors.New("无法复制地址，请手动选择或输入")
 		}
 		return nil
@@ -85,6 +89,12 @@ func (b *Bridge) Dispatch(action, target, expectedActive string) error {
 		return b.controller.Check()
 	case "channel":
 		return b.controller.SetChannel(target)
+	case "historyLimit":
+		limit, err := strconv.Atoi(target)
+		if err != nil {
+			return errors.New("历史保留数量须为整数")
+		}
+		return b.controller.SetHistoryLimit(limit)
 	case "restart", "stop":
 		if !s.Running || s.Active != expectedActive {
 			return changed

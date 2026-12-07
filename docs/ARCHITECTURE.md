@@ -15,7 +15,8 @@
 - **UI 与 DSH 分开。** 两个 Wails 窗口只加载启动器内嵌资源，通过 Go 桥接发送操作。默认浏览器负责官方 WebUI、认证、会话和 Agent 工作。Manager 只在内存中使用官方启动入口，不把令牌写入状态或日志，也不处理官方 Desktop 的 Profile。
 - **使用官方环境。** Manager 使用系统的 Node/npm，npm 缓存由 npm 管理。执行官方 CLI 时保留用户的 DSH 环境变量；默认工作目录是用户主目录，可通过 `-workspace` 指定。Manager 不创建私有 DSH Home，也不安装全局 `dsh`。
 - **只控制自己的进程。** 当前实例持有自身启动的 Node 进程句柄和私有控制管道。停止请求进入官方 CLI 的中断处理，不按端口查杀、不接管上次或外部运行的进程。退出超时不会继续启动另一个实例。受管服务固定监听 `127.0.0.1:43827`。
-- **状态独立。** 启动器的用户配置目录为 Windows `%APPDATA%\DSH Manager Launcher`，macOS `~/Library/Application Support/DSH Manager Launcher`。`selection.json` 记录渠道、当前成功版本和三个历史版本，`manager.lock` 保证单一启动器；Windows 在同一根下隔离 WebView2 用户数据。这些都不是 DSH 用户数据。
+- **状态独立。** 启动器的用户配置目录为 Windows `%APPDATA%\DSH Manager Launcher`，macOS `~/Library/Application Support/DSH Manager Launcher`。`selection.json` 记录渠道、当前成功版本、可回退版本和保留数量。`manager.lock` 保证单一启动器。Windows 在同一根下隔离 WebView2 用户数据。
+- **日志。** 启动器将 DSH Web 的 stdout/stderr 和 Manager 的操作及错误分别写入配置目录下的 `logs/dsh.log` 与 `logs/manager.log`。每个来源有一个轮转备份，主窗口读取最近的日志。写入前会屏蔽浏览器启动入口及常见凭据字段。
 
 ## 更新与回退
 

@@ -8,6 +8,11 @@ import (
 
 const Address = "http://127.0.0.1:43827/"
 
+const (
+	DefaultHistoryLimit = 1
+	MaxHistoryLimit     = 10
+)
+
 var versionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?(\+[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$`)
 
 func IsVersion(s string) bool { return len(s) <= 100 && versionPattern.MatchString(s) }
@@ -20,14 +25,27 @@ var (
 )
 
 type Selection struct {
-	Channel string   `json:"channel"`
-	Version string   `json:"version,omitempty"`
-	History []string `json:"history,omitempty"`
+	Channel      string   `json:"channel"`
+	Version      string   `json:"version,omitempty"`
+	History      []string `json:"history,omitempty"`
+	HistoryLimit int      `json:"historyLimit,omitempty"`
+}
+
+func (s Selection) historyLimit() int {
+	if s.HistoryLimit == 0 {
+		return DefaultHistoryLimit
+	}
+	return s.HistoryLimit
+}
+
+func (s Selection) rollbackHistory() []string {
+	return s.History[:min(len(s.History), s.historyLimit())]
 }
 
 type Snapshot struct {
 	Selected, Active, Candidate, Channel, Activity, Detail, Address string
 	History                                                         []string
+	HistoryLimit, MaxHistoryLimit                                   int
 	Running, Busy                                                   bool
 }
 
