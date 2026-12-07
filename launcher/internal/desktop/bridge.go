@@ -15,6 +15,7 @@ type controller interface {
 	Snapshot() launch.Snapshot
 	Primary() error
 	Restart() error
+	RetrySave(string) error
 	Stop() error
 	Check() error
 	Apply() error
@@ -87,6 +88,11 @@ func (b *Bridge) Dispatch(action, target, expectedActive string) error {
 		return b.controller.Primary()
 	case "check":
 		return b.controller.Check()
+	case "retrySave":
+		if target == "" || s.PendingSave != target {
+			return changed
+		}
+		return b.controller.RetrySave(target)
 	case "channel":
 		return b.controller.SetChannel(target)
 	case "historyLimit":

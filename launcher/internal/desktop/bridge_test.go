@@ -18,6 +18,7 @@ func (c *testController) Snapshot() launch.Snapshot       { return c.state }
 func (c *testController) record(call string) error        { c.calls = append(c.calls, call); return nil }
 func (c *testController) Primary() error                  { return c.record("primary") }
 func (c *testController) Restart() error                  { return c.record("restart") }
+func (c *testController) RetrySave(version string) error  { return c.record("retrySave:" + version) }
 func (c *testController) Stop() error                     { _ = c.record("stop"); return c.stopError }
 func (c *testController) Check() error                    { return c.record("check") }
 func (c *testController) Apply() error                    { return c.record("apply") }
@@ -64,6 +65,17 @@ func TestWindowActionsAndCleanAddressStayAvailableDuringOperation(t *testing.T) 
 	}
 	if err := b.Dispatch("check", "", ""); !errors.Is(err, launch.ErrBusy) {
 		t.Fatalf("busy = %v", err)
+	}
+}
+
+func TestRetrySaveUsesTheDisplayedPendingVersion(t *testing.T) {
+	c := &testController{state: launch.Snapshot{PendingSave: "1.1.0"}}
+	b := &Bridge{controller: c}
+	if err := b.Dispatch("retrySave", "1.2.0", ""); err == nil || len(c.calls) != 0 {
+		t.Fatalf("accepted a stale retry: %v, %v", err, c.calls)
+	}
+	if err := b.Dispatch("retrySave", "1.1.0", ""); err != nil || len(c.calls) != 1 || c.calls[0] != "retrySave:1.1.0" {
+		t.Fatalf("retry did not reach the controller: %v, %v", err, c.calls)
 	}
 }
 

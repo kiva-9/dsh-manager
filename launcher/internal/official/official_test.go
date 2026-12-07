@@ -1,16 +1,80 @@
 package official
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 )
+
+func TestStopBridgeDoesNotStopCLIChildren(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is needed to exercise the stop preload")
+	}
+	entry := filepath.Join(t.TempDir(), "web.mjs")
+	if err := os.WriteFile(entry, []byte(`
+import { spawnSync } from 'node:child_process';
+const child = spawnSync(process.execPath, [
+  ...process.execArgv, '-e', "setTimeout(() => console.log('plugin ran'), 60)",
+], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8' });
+console.log('plugin exit=' + child.status + ' output=' + child.stdout.trim());
+process.on('SIGINT', () => {
+  console.log('web stopped');
+  process.exit(0);
+});
+setInterval(() => {}, 1000);
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, node, stopBridgeImport, entry)
+	cmd.Env = append(os.Environ(), stopBridgeEnv+"=1")
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		cancel()
+		_ = cmd.Wait()
+	}()
+	lines := bufio.NewScanner(stdout)
+	if !lines.Scan() || lines.Text() != "plugin exit=0 output=plugin ran" {
+		t.Fatalf("inherited preload interfered with the plugin command: %q (%v)", lines.Text(), lines.Err())
+	}
+	if _, err := io.WriteString(stdin, "stop\n"); err != nil {
+		t.Fatal(err)
+	}
+	if err := stdin.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if !lines.Scan() || lines.Text() != "web stopped" {
+		t.Fatalf("the Web process did not handle the stop request: %q (%v)", lines.Text(), lines.Err())
+	}
+	if lines.Scan() || lines.Err() != nil {
+		t.Fatalf("unexpected output after stopping: %q (%v)", lines.Text(), lines.Err())
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestEntryRejectsUnexpectedOriginOrCredentials(t *testing.T) {
 	for _, addr := range []string{
