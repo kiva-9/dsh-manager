@@ -8,12 +8,14 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 	"github.com/kiva-9/dsh-manager/launcher/internal/official"
 )
@@ -71,40 +73,37 @@ func run() error {
 
 	var entries []string
 	store := launch.FileStore{Directory: filepath.Join(root, "manager")}
+	logs := diagnostics.New(filepath.Join(store.Directory, "logs"))
 	rt := pinned{official.Runtime{StateDir: store.Directory, Workspace: filepath.Join(root, "测试 工作区"),
-		OpenURL: func(u string) error { entries = append(entries, u); return nil }}}
-	c := launch.New(rt, store, launch.Selection{Channel: "latest"})
+		Log: logs.DSH, OpenURL: func(u string) error { entries = append(entries, u); return nil }}}
+	c := launch.New(rt, store, launch.Selection{Channel: "latest"}, logs.Manager)
 	defer c.Stop()
 
 	// If the fixed port is available, occupy it ourselves and prove the real
 	// backend refuses to attach or change ports without invoking Node at all.
-	crowded, err := net.Listen("tcp4", "127.0.0.1:43827")
+	crowded, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 43827})
 	if err != nil {
 		return errors.New("TCP 43827 is in use; smoke did not start or stop any DSH processes")
 	}
+	defer crowded.Close()
 	_, conflict := rt.Start(context.Background(), launch.Package{})
 	if conflict == nil || !strings.Contains(conflict.Error(), "43827") {
-		crowded.Close()
 		return errors.New("did not reject the occupied fixed port")
 	}
-	closed := make(chan error, 1)
-	go func() {
-		conn, e := crowded.Accept()
-		if e == nil {
-			conn.Close()
-		}
-		closed <- e
-	}()
+	if err := crowded.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		return err
+	}
 	conn, err := net.DialTimeout("tcp4", crowded.Addr().String(), time.Second)
 	if err != nil {
-		crowded.Close()
 		return errors.New("the occupied port's listener was altered")
 	}
+	accepted, err := crowded.AcceptTCP()
 	conn.Close()
-	crowded.Close()
-	if err := <-closed; err != nil {
-		return errors.New("the occupied port stopped accepting connections")
+	if err != nil {
+		return fmt.Errorf("the occupied port stopped accepting connections: %w", err)
 	}
+	accepted.Close()
+	crowded.Close()
 	fmt.Println("PASS fixed-port conflict left its existing listener alone")
 
 	fmt.Println("Preparing official DSH fixed versions in the isolated npm cache")
@@ -206,6 +205,18 @@ func run() error {
 	}
 	listener.Close()
 	fmt.Println("PASS test data preserved; original Cookie accepted; exactly one browser handoff; fixed port released")
+	entry, err := url.Parse(entries[0])
+	if err != nil {
+		return errors.New("cannot verify the captured logs against the browser handoff")
+	}
+	dsh, manager := logs.DSH.Recent(), logs.Manager.Recent()
+	token := entry.Query().Get("token")
+	if dsh.Error != "" || manager.Error != "" || !strings.Contains(dsh.Text, "DSH Web 已输出启动入口") ||
+		!strings.Contains(manager.Text, "DSH Web 已就绪，运行版本 "+newer) ||
+		token != "" && (strings.Contains(dsh.Text, token) || strings.Contains(manager.Text, token)) {
+		return errors.New("diagnostic streams are missing entries or contain the browser handoff token")
+	}
+	fmt.Println("PASS DSH and Manager logs capture the lifecycle and omit the browser handoff token")
 	return nil
 }
 

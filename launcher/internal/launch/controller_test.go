@@ -73,7 +73,7 @@ func (s *memoryStore) Save(v Selection) error {
 func TestLaunchRestartUpdateRollback(t *testing.T) {
 	r := &fakeRuntime{resolve: oldVersion}
 	s := &memoryStore{}
-	c := New(r, s, Selection{Channel: "latest"})
+	c := New(r, s, Selection{Channel: "latest"}, nil)
 	if err := c.Primary(); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func TestFailedPreparationAndStopLeaveRunningVersion(t *testing.T) {
 	for _, kind := range []string{"prepare", "stop"} {
 		t.Run(kind, func(t *testing.T) {
 			r := &fakeRuntime{resolve: newVersion}
-			c := New(r, &memoryStore{}, Selection{Channel: "latest", Version: oldVersion})
+			c := New(r, &memoryStore{}, Selection{Channel: "latest", Version: oldVersion}, nil)
 			if err := c.Primary(); err != nil {
 				t.Fatal(err)
 			}
@@ -147,7 +147,7 @@ func TestFailedTargetLaunchKeepsPriorSelection(t *testing.T) {
 	r := &fakeRuntime{resolve: newVersion}
 	old := Selection{Channel: "alpha", Version: oldVersion}
 	s := &memoryStore{selected: old}
-	c := New(r, s, old)
+	c := New(r, s, old, nil)
 	if err := c.Primary(); err != nil {
 		t.Fatal(err)
 	}
@@ -165,7 +165,7 @@ func TestFailedTargetLaunchKeepsPriorSelection(t *testing.T) {
 
 func TestRunningVersionRemainsVisibleDuringPreparation(t *testing.T) {
 	r := &fakeRuntime{resolve: newVersion}
-	c := New(r, &memoryStore{}, Selection{Channel: "latest", Version: oldVersion})
+	c := New(r, &memoryStore{}, Selection{Channel: "latest", Version: oldVersion}, nil)
 	if err := c.Primary(); err != nil {
 		t.Fatal(err)
 	}
@@ -190,10 +190,10 @@ func TestRunningVersionRemainsVisibleDuringPreparation(t *testing.T) {
 func TestFileStorePersistsAndRejectsInvalidState(t *testing.T) {
 	store := FileStore{Directory: t.TempDir()}
 	initial, err := store.Load()
-	if err != nil || initial.Channel != "latest" || initial.Version != "" {
+	if err != nil || initial.Channel != "latest" || initial.Version != "" || initial.HistoryLimit != DefaultHistoryLimit {
 		t.Fatalf("initial: %+v, %v", initial, err)
 	}
-	keep := withVersion(Selection{Channel: "latest", Version: oldVersion, History: []string{"0.1.9", "0.1.8", "0.1.7"}}, newVersion)
+	keep := withVersion(Selection{Channel: "latest", Version: oldVersion, History: []string{"0.1.9", "0.1.8", "0.1.7"}, HistoryLimit: 3}, newVersion)
 	if err := store.Save(initial); err != nil {
 		t.Fatal(err)
 	}
@@ -212,5 +212,68 @@ func TestFileStorePersistsAndRejectsInvalidState(t *testing.T) {
 	}
 	if b, err := os.ReadFile(file); err != nil || !strings.Contains(string(b), "dsh --help") {
 		t.Fatalf("record modified: %q %v", b, err)
+	}
+}
+
+func TestLegacyHistoryUsesDefaultUntilRetentionIsConfigured(t *testing.T) {
+	store := FileStore{Directory: t.TempDir()}
+	legacy := Selection{Channel: "alpha", Version: oldVersion, History: []string{"0.1.9", "0.1.8", "0.1.7"}}
+	if err := store.Save(legacy); err != nil {
+		t.Fatal(err)
+	}
+	selected, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &fakeRuntime{resolve: newVersion}
+	c := New(r, store, selected, nil)
+	if snapshot := c.Snapshot(); snapshot.HistoryLimit != 1 || !slices.Equal(snapshot.History, legacy.History[:1]) {
+		t.Fatalf("default history: %+v", snapshot)
+	}
+	if err := c.Rollback("0.1.8"); err == nil || len(r.log) != 0 {
+		t.Fatalf("retired rollback was offered: %v, %v", err, r.log)
+	}
+	if err := c.SetHistoryLimit(4); err != nil {
+		t.Fatal(err)
+	}
+	for _, invalid := range []int{0, MaxHistoryLimit + 1} {
+		if err := c.SetHistoryLimit(invalid); err == nil {
+			t.Fatalf("accepted invalid limit %d", invalid)
+		}
+	}
+	if err := c.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Apply(); err != nil {
+		t.Fatal(err)
+	}
+	selected, err = store.Load()
+	if err != nil || selected.HistoryLimit != 4 || !slices.Equal(selected.History, append([]string{oldVersion}, legacy.History...)) {
+		t.Fatalf("configured history after switching: %+v, %v", selected, err)
+	}
+	reopened := New(r, store, selected, nil)
+	if err := reopened.SetHistoryLimit(1); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.SetHistoryLimit(4); err != nil {
+		t.Fatal(err)
+	}
+	selected, err = store.Load()
+	if err != nil || selected.Version != newVersion || selected.Channel != "alpha" ||
+		selected.HistoryLimit != 4 || !slices.Equal(selected.History, []string{oldVersion}) {
+		t.Fatalf("pruned history or selection changed unexpectedly: %+v, %v", selected, err)
+	}
+}
+
+func TestRetentionSaveFailurePreservesAvailableHistory(t *testing.T) {
+	failure := errors.New("fixture save failure")
+	s := &memoryStore{err: failure}
+	selection := Selection{Channel: "latest", Version: oldVersion, History: []string{"0.1.9", "0.1.8"}, HistoryLimit: 3}
+	c := New(&fakeRuntime{}, s, selection, nil)
+	if err := c.SetHistoryLimit(1); !errors.Is(err, failure) {
+		t.Fatalf("save result: %v", err)
+	}
+	if snapshot := c.Snapshot(); snapshot.HistoryLimit != 3 || !slices.Equal(snapshot.History, selection.History) {
+		t.Fatalf("failed save affected history: %+v", snapshot)
 	}
 }

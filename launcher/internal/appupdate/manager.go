@@ -67,7 +67,7 @@ func New(u *updater.Updater) *Manager {
 	m.stageParent = parent
 	m.status.Enabled = true
 	m.status.Phase = "idle"
-	m.status.Message = "可检查 GitHub Releases 上的启动器版本。"
+	m.status.Message = ""
 	return m
 }
 

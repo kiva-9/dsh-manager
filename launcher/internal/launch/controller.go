@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 )
 
 // Controller serializes user actions but never holds mu across I/O. The tray
@@ -15,14 +18,15 @@ type Controller struct {
 	mu                                  sync.Mutex
 	rt                                  Runtime
 	store                               Store
+	log                                 *diagnostics.Log
 	selected                            Selection
 	proc                                Process
 	active, candidate, activity, detail string
 	busy                                bool
 }
 
-func New(rt Runtime, store Store, selected Selection) *Controller {
-	return &Controller{rt: rt, store: store, selected: selected}
+func New(rt Runtime, store Store, selected Selection, log *diagnostics.Log) *Controller {
+	return &Controller{rt: rt, store: store, selected: selected, log: log}
 }
 
 func (c *Controller) Snapshot() Snapshot {
@@ -36,7 +40,8 @@ func (c *Controller) Snapshot() Snapshot {
 		detail = "DSH Web 已退出，可重新启动"
 	}
 	return Snapshot{Selected: c.selected.Version, Active: active, Candidate: c.candidate, Channel: c.selected.Channel,
-		Activity: c.activity, Detail: detail, Address: Address, History: slices.Clone(c.selected.History), Running: running, Busy: c.busy}
+		Activity: c.activity, Detail: detail, Address: Address, History: slices.Clone(c.selected.rollbackHistory()),
+		HistoryLimit: c.selected.historyLimit(), MaxHistoryLimit: MaxHistoryLimit, Running: running, Busy: c.busy}
 }
 
 func (c *Controller) Primary() error {
@@ -115,6 +120,25 @@ func (c *Controller) SetChannel(channel string) error {
 	})
 }
 
+func (c *Controller) SetHistoryLimit(limit int) error {
+	return c.action("正在保存历史保留数量…", func(context.Context) error {
+		if limit < DefaultHistoryLimit || limit > MaxHistoryLimit {
+			return fmt.Errorf("历史保留数量须为 %d 到 %d 的整数", DefaultHistoryLimit, MaxHistoryLimit)
+		}
+		selected := c.selected
+		selected.HistoryLimit = limit
+		selected.History = selected.rollbackHistory()
+		if err := c.store.Save(selected); err != nil {
+			return err
+		}
+		c.mu.Lock()
+		c.selected = selected
+		c.detail = fmt.Sprintf("已设置保留最近 %d 个可回退版本", limit)
+		c.mu.Unlock()
+		return nil
+	})
+}
+
 func (c *Controller) Apply() error {
 	return c.action("正在准备切换版本…", func(ctx context.Context) error {
 		if c.candidate == "" {
@@ -126,7 +150,7 @@ func (c *Controller) Apply() error {
 
 func (c *Controller) Rollback(version string) error {
 	return c.action("正在准备回退…", func(ctx context.Context) error {
-		if !slices.Contains(c.selected.History, version) {
+		if !slices.Contains(c.selected.rollbackHistory(), version) {
 			return errors.New("该版本不在可回退历史中")
 		}
 		return c.switchVersion(ctx, version)
@@ -141,12 +165,22 @@ func (c *Controller) action(activity string, work func(context.Context) error) (
 	}
 	c.busy, c.activity, c.detail = true, activity, ""
 	c.mu.Unlock()
+	c.log.Append("INFO", activity)
 	defer func() {
 		c.mu.Lock()
-		defer c.mu.Unlock()
 		c.busy, c.activity = false, ""
 		if err != nil {
 			c.detail = err.Error()
+		}
+		detail := c.detail
+		c.mu.Unlock()
+		if err != nil {
+			c.log.Append("ERROR", detail)
+		} else if detail != "" {
+			c.log.Append("INFO", detail)
+		} else {
+			name := strings.TrimPrefix(strings.TrimSuffix(activity, "…"), "正在")
+			c.log.Append("INFO", name+"完成")
 		}
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
@@ -158,6 +192,7 @@ func (c *Controller) progress(text string) {
 	c.mu.Lock()
 	c.activity = text
 	c.mu.Unlock()
+	c.log.Append("INFO", text)
 }
 
 func (c *Controller) stop(ctx context.Context) error {
@@ -200,6 +235,7 @@ func (c *Controller) switchVersion(ctx context.Context, target string) error {
 	c.mu.Lock()
 	c.proc, c.active = p, target
 	c.mu.Unlock()
+	c.log.Append("INFO", "DSH Web 已就绪，运行版本 "+target)
 	if target != c.selected.Version {
 		selection := withVersion(c.selected, target)
 		if err := c.store.Save(selection); err != nil {

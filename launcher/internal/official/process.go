@@ -61,21 +61,32 @@ func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process,
 	if err != nil {
 		return nil, errors.New("无法建立本地停止通道")
 	}
-	capture := &readiness{urls: make(chan *url.URL, 1)}
-	cmd.Stdout, cmd.Stderr = capture, io.Discard
+	stdout := &childOutput{urls: make(chan *url.URL, 1), record: func(line string) { r.Log.Append("STDOUT", line) }}
+	stderr := &childOutput{record: func(line string) { r.Log.Append("STDERR", line) }}
+	cmd.Stdout, cmd.Stderr = stdout, stderr
 	if err := cmd.Start(); err != nil {
 		input.Close()
 		return nil, errors.New("无法启动官方 DSH CLI，请检查 Node.js 安装")
 	}
 	p := &webProcess{cmd: cmd, input: input, done: make(chan struct{}), openURL: r.OpenURL}
-	go func() { _ = cmd.Wait(); close(p.done) }()
+	go func() {
+		err := cmd.Wait()
+		stdout.finishLine(false)
+		stderr.finishLine(false)
+		if err != nil {
+			r.Log.Append("PROCESS", "DSH Web 进程已退出："+err.Error())
+		} else {
+			r.Log.Append("PROCESS", "DSH Web 进程已退出")
+		}
+		close(p.done)
+	}()
 	select {
 	case <-p.done:
 		if err := assertPortFree(); err != nil {
 			return nil, err
 		}
 		return nil, errors.New("DSH 在就绪前退出；请用官方 CLI 检查 Web Profile 的启动诊断")
-	case u := <-capture.urls:
+	case u := <-stdout.urls:
 		if err := verifyWeb(ctx, u); err != nil {
 			p.abortStart()
 			return nil, err
@@ -158,13 +169,14 @@ func (p *webProcess) abortStart() {
 	}
 }
 
-type readiness struct {
+type childOutput struct {
 	line    []byte
 	discard bool
 	urls    chan *url.URL
+	record  func(string)
 }
 
-func (r *readiness) Write(p []byte) (int, error) {
+func (r *childOutput) Write(p []byte) (int, error) {
 	n := len(p)
 	for len(p) > 0 {
 		i := bytes.IndexByte(p, '\n')
@@ -181,19 +193,34 @@ func (r *readiness) Write(p []byte) (int, error) {
 		if i < 0 {
 			break
 		}
-		if !r.discard {
-			if u := parseEntry(string(r.line)); u != nil {
-				select {
-				case r.urls <- u:
-				default:
-				}
-			}
-		}
+		r.finishLine(true)
 		r.line = r.line[:0]
 		r.discard = false
 		p = p[i+1:]
 	}
 	return n, nil
+}
+
+func (r *childOutput) finishLine(complete bool) {
+	if r.discard {
+		if r.record != nil {
+			r.record("输出行超过 8 KiB，已省略")
+		}
+		return
+	}
+	line := string(r.line)
+	if r.record != nil && line != "" {
+		r.record(line)
+	}
+	// Only complete lines on stdout may signal that the service is ready.
+	if complete && r.urls != nil {
+		if u := parseEntry(line); u != nil {
+			select {
+			case r.urls <- u:
+			default:
+			}
+		}
+	}
 }
 
 func parseEntry(line string) *url.URL {

@@ -2,6 +2,7 @@ package desktop
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
@@ -21,7 +22,10 @@ func (c *testController) Stop() error                     { _ = c.record("stop")
 func (c *testController) Check() error                    { return c.record("check") }
 func (c *testController) Apply() error                    { return c.record("apply") }
 func (c *testController) SetChannel(channel string) error { return c.record("channel:" + channel) }
-func (c *testController) Rollback(version string) error   { return c.record("rollback:" + version) }
+func (c *testController) SetHistoryLimit(limit int) error {
+	return c.record("historyLimit:" + strconv.Itoa(limit))
+}
+func (c *testController) Rollback(version string) error { return c.record("rollback:" + version) }
 
 func TestRejectsStaleTargetsAndRoutesBothViewsToSameController(t *testing.T) {
 	c := &testController{state: launch.Snapshot{Running: true, Active: "1.0.0", Candidate: "1.1.0", History: []string{"0.9.0"}}}
@@ -49,7 +53,7 @@ func TestWindowActionsAndCleanAddressStayAvailableDuringOperation(t *testing.T) 
 	var shown, hidden int
 	var copied string
 	c := &testController{state: launch.Snapshot{Busy: true, Address: "unexpected-data"}}
-	b := &Bridge{controller: c, showMain: func() { shown++ }, hideTray: func() { hidden++ }, copyAddress: func(s string) bool { copied = s; return true }}
+	b := &Bridge{controller: c, showMain: func() { shown++ }, hideTray: func() { hidden++ }, copyText: func(s string) bool { copied = s; return true }}
 	for _, action := range []string{"showMain", "hideTray", "copyAddress"} {
 		if err := b.Dispatch(action, "not address data", ""); err != nil {
 			t.Fatal(err)

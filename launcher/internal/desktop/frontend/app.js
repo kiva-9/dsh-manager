@@ -1,4 +1,5 @@
 import { Call } from '/wails/runtime.js';
+import { bindLogs } from './logs.js';
 
 const bridge = 'github.com/kiva-9/dsh-manager/launcher/internal/desktop.Bridge';
 const byId = (id) => document.getElementById(id);
@@ -7,8 +8,10 @@ const channel = byId('channel');
 const channelLabel = byId('channel-label');
 const candidateInfo = byId('candidate-info');
 const historyList = byId('history');
+const historyLimit = byId('history-limit');
 const dialog = byId('confirm-dialog');
 const managerFeedback = byId('manager-feedback');
+const copyButton = document.querySelector('[data-action="copyAddress"]');
 const actionButtons = [...document.querySelectorAll('button[data-action]')];
 
 const channels = new Map([
@@ -30,10 +33,12 @@ const actions = {
   check: { label: '检查更新', progress: '正在检查更新…' },
   apply: { label: '应用更新', progress: '正在应用更新…' },
   channel: { label: '切换更新渠道', progress: '正在保存更新渠道…' },
+  historyLimit: { label: '调整历史保留数量', progress: '正在保存历史保留数量…' },
   rollback: { label: '回退版本', progress: '正在回退版本…' },
   quit: { label: '退出管理器', progress: '正在退出管理器…' },
   showMain: { label: '打开管理窗口', progress: '正在打开管理窗口…' },
-  hideTray: { label: '关闭托盘面板', progress: '正在关闭托盘面板…' },
+  hideTray: { label: '关闭速览', progress: '正在关闭速览…' },
+  copyAddress: { label: '复制本机地址' },
   managerCheck: { manager: 'check', label: '检查更新', progress: '正在检查启动器更新…' },
   managerDownload: { manager: 'download', label: '下载更新', progress: '正在下载启动器更新…' },
   managerRestart: { manager: 'restart', label: '安装并重启', progress: '正在安装更新并重启启动器…' },
@@ -53,6 +58,7 @@ let refreshNumber = 0;
 let refreshInFlight = null;
 let refreshAgain = false;
 let refreshTimer;
+let copyTimer;
 let historyRows = [];
 let confirmation = null;
 
@@ -65,8 +71,8 @@ function errorMessage(error) {
   return typeof message === 'string' && message.trim() ? message.trim() : '请稍后重试。';
 }
 
-function isWindowAction(action) {
-  return action === 'showMain' || action === 'hideTray';
+function isLocalAction(action) {
+  return action === 'showMain' || action === 'hideTray' || action === 'copyAddress';
 }
 
 function managerBusy() {
@@ -84,7 +90,8 @@ function canDispatchManager(action, target) {
 }
 
 function canDispatch(action, target) {
-  if (isWindowAction(action)) return !windowAction;
+  if (action === 'copyAddress') return !windowAction && Boolean(snapshot?.Address) && !snapshotError;
+  if (isLocalAction(action)) return !windowAction;
   if (pending || awaitingSnapshot) return false;
   if (actions[action]?.manager) return canDispatchManager(action, target);
   if (!snapshot || snapshotError || snapshot.Busy || managerBusy()) return false;
@@ -98,6 +105,10 @@ function canDispatch(action, target) {
       return Boolean(target) && target !== snapshot.Selected && snapshot.History?.includes(target);
     case 'channel':
       return channels.has(target) && target !== snapshot.Channel;
+    case 'historyLimit': {
+      const limit = Number(target);
+      return Number.isInteger(limit) && limit >= 1 && limit <= snapshot.MaxHistoryLimit && limit !== snapshot.HistoryLimit;
+    }
     default:
       return true;
   }
@@ -110,7 +121,18 @@ function primaryLabel() {
 
 function renderHistory() {
   if (!historyList) return;
-  const versions = [...new Set((snapshot?.History ?? []).filter((version) => version.trim()))].slice(0, 3);
+  if (snapshot && historyLimit.options.length !== snapshot.MaxHistoryLimit + 1) {
+    const options = Array.from({ length: snapshot.MaxHistoryLimit }, (_, index) => {
+      const count = index + 1;
+      return new Option(`${count} 个`, String(count));
+    });
+    historyLimit.replaceChildren(historyLimit.options[0], ...options);
+  }
+  const choice = pending ?? (dialog.open ? confirmation : null);
+  const limit = choice?.action === 'historyLimit' ? choice.target : String(snapshot?.HistoryLimit ?? '');
+  if (historyLimit.value !== limit) historyLimit.value = limit;
+  historyLimit.disabled = !canDispatch('check');
+  const versions = snapshot?.History ?? [];
   if (versions.length !== historyRows.length || versions.some((version, index) => version !== historyRows[index].version)) {
     if (historyList.contains(document.activeElement)) byId('history-title').focus({ preventScroll: true });
     historyRows = versions.map((version) => {
@@ -125,7 +147,7 @@ function renderHistory() {
   }
   const empty = byId('history-empty');
   empty.hidden = versions.length > 0;
-  setText(empty, snapshot ? '暂无历史版本' : '—');
+  setText(byId('history-message'), snapshot ? '暂无可回退的版本' : snapshotError ? '暂时无法读取历史版本' : '正在读取历史版本…');
   for (const { version, state, button } of historyRows) {
     const installed = version === snapshot.Selected;
     const running = snapshot.Running && version === snapshot.Active;
@@ -137,10 +159,10 @@ function renderHistory() {
 
 function renderFeedback() {
   const localAction = pending?.action;
-  const operation = (actions[localAction]?.manager ? '' : localAction) || windowAction;
+  const operation = (actions[localAction]?.manager ? '' : actions[localAction]?.progress) || actions[windowAction]?.progress;
   const remoteActivity = snapshotError || awaitingSnapshot ? '' : snapshot?.Activity;
   const busy = !snapshotError && !awaitingSnapshot && snapshot?.Busy;
-  const activity = remoteActivity || (operation ? actions[operation].progress : '') || (busy ? '正在处理…' : '');
+  const activity = remoteActivity || operation || (busy ? '正在处理…' : '');
   const errors = [];
   if (actionError) errors.push(actionError.text);
   if (snapshotError) {
@@ -148,9 +170,12 @@ function renderFeedback() {
     errors.push(`${context}\n${snapshotError}`);
   }
   const detail = snapshot?.Detail || '';
-  byId('spinner').hidden = !(operation || busy || (!snapshot && !snapshotError));
+  const shownDetail = detail === actionError?.message ? '' : detail;
+  const spinning = Boolean(operation || busy || (!snapshot && !snapshotError));
+  byId('service-feedback').hidden = !(spinning || activity || shownDetail || errors.length);
+  byId('spinner').hidden = !spinning;
   setText(byId('activity'), activity);
-  setText(byId('detail'), detail === actionError?.message ? '' : detail);
+  setText(byId('detail'), shownDetail);
   setText(byId('feedback-error'), errors.join('\n'));
 }
 
@@ -175,7 +200,7 @@ function renderManager() {
       !managerStatus.Enabled ? '开发版或未签名的构建不支持应用内更新。' :
       busy ? '正在处理启动器更新…' :
       managerStatus.Ready ? '下载完成，可以安装并重启启动器。' :
-      managerStatus.Candidate ? '发现可用更新，可以下载。' : '检查是否有可用的启动器更新。'
+      managerStatus.Candidate ? '发现可用更新，可以下载。' : ''
     );
     if (managerStatus.Ready && !busy && (!snapshot || snapshotError || snapshot.Busy)) {
       message += ' DSH Web 状态就绪后即可安装。';
@@ -188,6 +213,9 @@ function renderManager() {
   setText(byId('manager-message'), message);
   setText(byId('manager-error'), errors.join('\n'));
   byId('manager-spinner').hidden = !(progress || busy);
+  byId('manager-check').hidden = !managerStatus?.Enabled || managerStatus.Ready;
+  byId('manager-download').hidden = !managerStatus?.Candidate || managerStatus.Ready;
+  byId('manager-restart').hidden = !managerStatus?.Ready;
 }
 
 function canFocus(element) {
@@ -222,24 +250,25 @@ function render() {
   }
   if (status.dataset.state !== state) status.dataset.state = state;
   setText(byId('status-label'), label);
-  setText(byId('primary'), primaryLabel());
+  setText(byId('primary-label'), primaryLabel());
   setText(byId('address'), snapshot?.Address || '—');
   setText(byId('selected'), snapshot?.Selected || '—');
   setText(byId('active'), snapshot?.Active || (snapshot?.Running ? '未确认' : '—'));
   setText(byId('candidate'), snapshot?.Candidate || '—');
+  const prepared = Boolean(snapshot?.Candidate);
+  byId('apply').hidden = !prepared;
 
   if (channel) {
     const key = pending?.action === 'channel' ? pending.target : snapshot?.Channel;
     const value = channels.has(key) ? key : '';
     if (channel.value !== value) channel.value = value;
     channel.disabled = !canDispatch('check');
+    byId('candidate').closest('.candidate-field').classList.toggle('has-candidate', prepared);
   }
   if (channelLabel) {
     const key = snapshot?.Channel;
     setText(channelLabel, channels.get(key) || key || '—');
-    const prepared = Boolean(snapshot?.Candidate);
     candidateInfo.hidden = !prepared;
-    byId('apply').hidden = !prepared;
     byId('check').hidden = prepared;
   }
 
@@ -263,7 +292,9 @@ function scheduleRefresh(delay) {
 
 async function readSnapshot() {
   const value = await Call.ByName(`${bridge}.Snapshot`);
-  if (typeof value?.Active !== 'string' || typeof value.Running !== 'boolean' || typeof value.Busy !== 'boolean') {
+  if (typeof value?.Active !== 'string' || typeof value.Running !== 'boolean' || typeof value.Busy !== 'boolean' ||
+      !Number.isInteger(value.HistoryLimit) || !Number.isInteger(value.MaxHistoryLimit) ||
+      value.HistoryLimit < 1 || value.HistoryLimit > value.MaxHistoryLimit) {
     throw new Error('管理器返回的状态无效。');
   }
   return value;
@@ -316,8 +347,20 @@ function refresh() {
   });
 }
 
+function showCopiedAddress() {
+  clearTimeout(copyTimer);
+  copyButton.dataset.copied = '';
+  copyButton.title = '已复制本机地址';
+  setText(byId('copy-feedback'), '已复制本机地址');
+  copyTimer = setTimeout(() => {
+    delete copyButton.dataset.copied;
+    copyButton.title = '复制本机地址';
+    setText(byId('copy-feedback'), '');
+  }, 1800);
+}
+
 async function dispatch(action, target, expectedActive, expectedRunning) {
-  const windowCommand = isWindowAction(action);
+  const windowCommand = isLocalAction(action);
   const { manager, label } = actions[action];
   const actionLabel = action === 'primary' ? primaryLabel() : label;
   if (windowCommand) windowAction = action;
@@ -340,6 +383,7 @@ async function dispatch(action, target, expectedActive, expectedRunning) {
       const request = Call.ByName(`${bridge}.Dispatch`, action, target, expectedActive);
       if (!windowCommand) refresh();
       await request;
+      if (action === 'copyAddress') showCopiedAddress();
     }
   } catch (error) {
     const message = errorMessage(error);
@@ -372,6 +416,10 @@ function confirmationMessage(action, target) {
       const impact = snapshot.Running ? `切换版本会暂时中断 DSH Web。${save}` : '切换后将启动此版本的 DSH Web。';
       return `将切换到 ${target}。\n\n${impact}`;
     }
+    case 'historyLimit':
+      return (snapshot.History?.length ?? 0) > Number(target)
+        ? `将保留最近 ${target} 个可回退版本。较旧的条目会移出回退列表。`
+        : '';
     case 'quit':
       return snapshot.Running ? `退出管理器将停止它正在管理的 DSH Web。${save}` : '退出 DSH 管理器并关闭托盘控制。';
     case 'managerRestart': {
@@ -393,7 +441,9 @@ function requestAction(action, target, trigger) {
   confirmation = { action, target, trigger, active: snapshot.Active, running: snapshot.Running };
   setText(byId('confirm-title'), `确认${actions[action].label}`);
   setText(byId('confirm-message'), message);
-  setText(byId('confirm-action'), actions[action].label);
+  const confirmAction = byId('confirm-action');
+  setText(confirmAction, actions[action].label);
+  confirmAction.classList.toggle('danger', action === 'stop' || action === 'quit');
   dialog.returnValue = '';
   dialog.showModal();
 }
@@ -406,6 +456,10 @@ document.addEventListener('click', (event) => {
 });
 
 channel?.addEventListener('change', () => requestAction('channel', channel.value, channel));
+historyLimit?.addEventListener('change', () => {
+  requestAction('historyLimit', historyLimit.value, historyLimit);
+  renderHistory();
+});
 
 dialog.querySelector('form').addEventListener('submit', (event) => {
   if (event.submitter?.value !== 'confirm') return;
@@ -429,8 +483,10 @@ dialog.querySelector('form').addEventListener('submit', (event) => {
 
 dialog.addEventListener('close', () => {
   if (dialog.open) return;
+  const historyChanged = confirmation?.action === 'historyLimit';
   const trigger = confirmation?.trigger;
   confirmation = null;
+  if (historyChanged) renderHistory();
   if (trigger && document.activeElement === document.body) {
     if (canFocus(trigger)) trigger.focus({ preventScroll: true });
     else fallbackFocus(trigger);
@@ -444,3 +500,4 @@ window.addEventListener('focus', () => {
 
 render();
 refresh();
+if (byId('logs')) bindLogs((method, ...args) => Call.ByName(`${bridge}.${method}`, ...args));

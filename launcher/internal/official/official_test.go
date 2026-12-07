@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 )
 
 func TestEntryRejectsUnexpectedOriginOrCredentials(t *testing.T) {
@@ -32,10 +34,14 @@ func TestEntryRejectsUnexpectedOriginOrCredentials(t *testing.T) {
 }
 
 func TestReadinessAcceptsSplitLineNotOversizedOutput(t *testing.T) {
-	r := &readiness{urls: make(chan *url.URL, 1)}
+	log := diagnostics.New(t.TempDir()).DSH
+	r := &childOutput{urls: make(chan *url.URL, 1), record: func(line string) { log.Append("STDOUT", line) }}
 	io.WriteString(r, strings.Repeat("q", 9000)+"dsh web: http://127.0.0.1:43827/?token=bad\n")
 	io.WriteString(r, "dsh ")
 	io.WriteString(r, "web: http://127.0.0.1:43827/?token=good\r\n")
+	stderr := &childOutput{record: func(line string) { log.Append("STDERR", line) }}
+	io.WriteString(stderr, "final diagnostic")
+	stderr.finishLine(false)
 	select {
 	case u := <-r.urls:
 		if u.Query().Get("token") != "good" {
@@ -43,6 +49,11 @@ func TestReadinessAcceptsSplitLineNotOversizedOutput(t *testing.T) {
 		}
 	default:
 		t.Fatal("missing readiness record")
+	}
+	got := log.Recent().Text
+	if strings.Contains(got, "token=") || !strings.Contains(got, "DSH Web 已输出启动入口") ||
+		!strings.Contains(got, "STDERR  final diagnostic") || !strings.Contains(got, "超过 8 KiB") {
+		t.Fatalf("incorrect captured output: %q", got)
 	}
 }
 

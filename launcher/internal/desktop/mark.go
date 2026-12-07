@@ -2,23 +2,23 @@ package desktop
 
 import (
 	"bytes"
+	_ "embed"
 	"image"
 	"image/color"
 	"image/draw"
 	"image/png"
 )
 
-// Reuse the launcher's blue D mark; macOS gets an unpainted template for the
-// menu bar's native appearance adaptation.
+//go:embed frontend/mark.png
+var launcherMark []byte
+
+// macOS gets an unpainted template for the menu bar's appearance adaptation.
 func mark(template bool) []byte {
+	if !template {
+		return launcherMark
+	}
 	img := image.NewNRGBA(image.Rect(0, 0, 32, 32))
 	ink := image.NewUniform(color.Black)
-	if !template {
-		tile := image.NewUniform(color.NRGBA{R: 36, G: 87, B: 129, A: 255})
-		draw.Draw(img, image.Rect(2, 5, 30, 27), tile, image.Point{}, draw.Src)
-		draw.Draw(img, image.Rect(5, 2, 27, 30), tile, image.Point{}, draw.Src)
-		ink = image.NewUniform(color.White)
-	}
 	for y, line := range [...]string{"#####...", "#######.", "##...###", "##....##", "##....##", "##....##", "##....##", "##...###", "#######.", "#####..."} {
 		for x, pixel := range line {
 			if pixel == '#' {

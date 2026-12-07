@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/kiva-9/dsh-manager/launcher/internal/appupdate"
+	"github.com/kiva-9/dsh-manager/launcher/internal/diagnostics"
 	"github.com/kiva-9/dsh-manager/launcher/internal/launch"
 	"github.com/wailsapp/wails/v3/pkg/application"
 	"github.com/wailsapp/wails/v3/pkg/events"
@@ -23,7 +24,7 @@ var assets embed.FS
 
 const appName = "DSH Manager"
 
-func Run(c *launch.Controller, stateDir string) error {
+func Run(c *launch.Controller, stateDir string, logs *diagnostics.Logs) error {
 	files, err := fs.Sub(assets, "frontend")
 	if err != nil {
 		return err
@@ -32,7 +33,7 @@ func Run(c *launch.Controller, stateDir string) error {
 	if err := os.MkdirAll(webview, 0o700); err != nil {
 		return err
 	}
-	bridge := &Bridge{controller: c}
+	bridge := &Bridge{controller: c, logs: logs}
 	var allowQuit, quitPrompt atomic.Bool
 	var requestQuit func()
 	var manager *appupdate.Manager
@@ -71,11 +72,11 @@ func Run(c *launch.Controller, stateDir string) error {
 	bridge.allowUpdateExit = allowQuit.Store
 	bridge.openReleases = func() error { return app.Browser.OpenURL(appupdate.ReleasesURL) }
 	main := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "manager", Title: appName, URL: "/index.html", Width: 860, Height: 768,
+		Name: "manager", Title: appName, URL: "/index.html", Width: 860, Height: 724,
 		MinWidth: 650, MinHeight: 500, InitialPosition: application.WindowCentered, DefaultContextMenuDisabled: true,
 	})
 	popover := app.Window.NewWithOptions(application.WebviewWindowOptions{
-		Name: "summary", Title: "DSH 速览", URL: "/tray.html", Width: 368, Height: 396,
+		Name: "summary", Title: "DSH 速览", URL: "/tray.html", Width: 368, Height: 376,
 		Frameless: true, AlwaysOnTop: true, Hidden: true, DisableResize: true, HideOnFocusLost: true, DefaultContextMenuDisabled: true,
 		Windows: application.WindowsWindow{HiddenOnTaskbar: true},
 	})
@@ -106,7 +107,7 @@ func Run(c *launch.Controller, stateDir string) error {
 		main.Focus()
 	}
 	bridge.hideTray = func() { popover.Hide() }
-	bridge.copyAddress = app.Clipboard.SetText
+	bridge.copyText = app.Clipboard.SetText
 	bridge.quit = func() {
 		allowQuit.Store(true)
 		// Allow the binding reply to be delivered before destroying WebViews.

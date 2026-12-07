@@ -14,7 +14,7 @@ func (b *Bridge) ManagerStatus() appupdate.Status {
 	return b.manager.Status()
 }
 
-func (b *Bridge) ManagerAction(action, target, expectedActive string) error {
+func (b *Bridge) ManagerAction(action, target, expectedActive string) (result error) {
 	if action == "releases" {
 		if b.openReleases == nil {
 			return errors.New("无法打开系统浏览器")
@@ -35,6 +35,17 @@ func (b *Bridge) ManagerAction(action, target, expectedActive string) error {
 	if state.Busy {
 		return launch.ErrBusy
 	}
+	b.logManagerAction(action, target)
+	defer func() {
+		if b.logs == nil {
+			return
+		}
+		if result != nil {
+			b.logs.Manager.Append("ERROR", result.Error())
+		} else {
+			b.logs.Manager.Append("INFO", b.manager.Status().Message)
+		}
+	}()
 	switch action {
 	case "check":
 		return b.manager.Check()
@@ -71,5 +82,19 @@ func (b *Bridge) ManagerAction(action, target, expectedActive string) error {
 		return err
 	default:
 		return errors.New("未知的启动器更新操作")
+	}
+}
+
+func (b *Bridge) logManagerAction(action, target string) {
+	if b.logs == nil {
+		return
+	}
+	switch action {
+	case "check":
+		b.logs.Manager.Append("INFO", "正在检查启动器更新")
+	case "download":
+		b.logs.Manager.Append("INFO", "正在下载启动器 "+target)
+	case "restart":
+		b.logs.Manager.Append("INFO", "正在准备安装启动器 "+target)
 	}
 }
