@@ -17,10 +17,11 @@ const (
 )
 
 type fakeRuntime struct {
-	log                           []string
-	resolve                       string
-	prepareErr, startErr, stopErr error
-	beforePrepare                 func()
+	log                 []string
+	resolve             string
+	prepareErr, stopErr error
+	beforePrepare       func()
+	start               func(Package) (Process, error)
 }
 
 type fakeProcess struct {
@@ -37,12 +38,12 @@ func (r *fakeRuntime) Prepare(_ context.Context, version string) (Package, error
 	if r.beforePrepare != nil {
 		r.beforePrepare()
 	}
-	return Package{Version: version}, r.prepareErr
+	return Package{Version: version, Node: "fixture-node", Entry: filepath.Join("packages", version, "bin.js")}, r.prepareErr
 }
 func (r *fakeRuntime) Start(_ context.Context, pkg Package) (Process, error) {
 	r.log = append(r.log, "start "+pkg.Version)
-	if r.startErr != nil {
-		return nil, r.startErr
+	if r.start != nil {
+		return r.start(pkg)
 	}
 	return &fakeProcess{r, true}, nil
 }
@@ -143,7 +144,51 @@ func TestFailedPreparationAndStopLeaveRunningVersion(t *testing.T) {
 	}
 }
 
-func TestFailedTargetLaunchKeepsPriorSelection(t *testing.T) {
+func TestFailedSwitchRestoresPriorRunningPackage(t *testing.T) {
+	for _, action := range []string{"update", "rollback"} {
+		t.Run(action, func(t *testing.T) {
+			r := &fakeRuntime{resolve: newVersion}
+			old := Selection{Channel: "alpha", Version: oldVersion, History: []string{newVersion}}
+			s := &memoryStore{selected: old}
+			c := New(r, s, old, nil)
+			if err := c.Primary(); err != nil {
+				t.Fatal(err)
+			}
+			running := c.active
+			if err := c.Check(); err != nil {
+				t.Fatal(err)
+			}
+			targetErr := errors.New("fixture startup failure")
+			r.start = func(pkg Package) (Process, error) {
+				if pkg.Version == newVersion {
+					return nil, targetErr
+				}
+				if pkg != running {
+					t.Fatalf("recovery did not reuse the running package: %+v, want %+v", pkg, running)
+				}
+				return &fakeProcess{r, true}, nil
+			}
+			r.log = nil
+			var err error
+			if action == "update" {
+				err = c.Apply()
+			} else {
+				err = c.Rollback(newVersion)
+			}
+			v := c.Snapshot()
+			if !errors.Is(err, targetErr) || !v.Running || v.Active != oldVersion ||
+				!strings.Contains(v.Detail, "已恢复运行版本 "+oldVersion) || !reflect.DeepEqual(s.selected, old) {
+				t.Fatalf("err=%v snapshot=%+v saved=%+v", err, v, s.selected)
+			}
+			want := []string{"prepare " + newVersion, "stop", "start " + newVersion, "start " + oldVersion}
+			if !slices.Equal(r.log, want) {
+				t.Fatalf("commands %q want %q", r.log, want)
+			}
+		})
+	}
+}
+
+func TestFailedTargetAndRecoveryKeepPriorSelection(t *testing.T) {
 	r := &fakeRuntime{resolve: newVersion}
 	old := Selection{Channel: "alpha", Version: oldVersion}
 	s := &memoryStore{selected: old}
@@ -154,12 +199,100 @@ func TestFailedTargetLaunchKeepsPriorSelection(t *testing.T) {
 	if err := c.Check(); err != nil {
 		t.Fatal(err)
 	}
-	r.startErr = errors.New("fixture startup failure")
-	if err := c.Apply(); !errors.Is(err, r.startErr) {
+	startErr := errors.New("fixture startup failure")
+	recoveryErr := errors.New("fixture recovery failure")
+	r.start = func(pkg Package) (Process, error) {
+		if pkg.Version == newVersion {
+			return nil, startErr
+		}
+		return nil, recoveryErr
+	}
+	if err := c.Apply(); !errors.Is(err, startErr) || !errors.Is(err, recoveryErr) {
 		t.Fatalf("got %v", err)
 	}
 	if !reflect.DeepEqual(s.selected, old) || c.Snapshot().Running {
 		t.Fatalf("unexpected state: %#v", c.Snapshot())
+	}
+}
+
+func TestFailedTargetStillExitingRemainsOwned(t *testing.T) {
+	r := &fakeRuntime{resolve: newVersion}
+	c := New(r, &memoryStore{}, Selection{Channel: "latest", Version: oldVersion}, nil)
+	if err := c.Primary(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Check(); err != nil {
+		t.Fatal(err)
+	}
+	failed := &fakeProcess{r, true}
+	r.start = func(pkg Package) (Process, error) {
+		if pkg.Version != newVersion {
+			t.Fatal("started recovery while the target was still running")
+		}
+		return failed, errors.New("fixture target still exiting")
+	}
+	if err := c.Apply(); err == nil {
+		t.Fatal("start should have failed")
+	}
+	if v := c.Snapshot(); !v.Running || v.Active != "" || v.Selected != oldVersion {
+		t.Fatalf("unexpected pending exit state: %+v", v)
+	}
+	if err := c.Stop(); err != nil || failed.Alive() {
+		t.Fatalf("target was not stopped: %v", err)
+	}
+}
+
+func TestFailedVersionSaveCanBeRetriedWithoutRestart(t *testing.T) {
+	r := &fakeRuntime{resolve: newVersion}
+	old := Selection{Channel: "alpha", Version: oldVersion}
+	s := &memoryStore{selected: old}
+	c := New(r, s, old, nil)
+	if err := c.Primary(); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Check(); err != nil {
+		t.Fatal(err)
+	}
+	writeErr := errors.New("fixture write failure")
+	s.err = writeErr
+	if err := c.Apply(); !errors.Is(err, writeErr) {
+		t.Fatalf("Apply: %v", err)
+	}
+	if err := c.Check(); err != nil {
+		t.Fatal(err)
+	}
+	if v := c.Snapshot(); !v.Running || v.Active != newVersion || v.Selected != oldVersion || v.PendingSave != newVersion || s.selected.Version != oldVersion {
+		t.Fatalf("pending save was lost: %+v, saved=%+v", v, s.selected)
+	}
+	if err := c.RetrySave(oldVersion); err == nil {
+		t.Fatal("accepted a retry for the wrong version")
+	}
+	r.log = nil
+	s.err = nil
+	if err := c.RetrySave(newVersion); err != nil {
+		t.Fatal(err)
+	}
+	if v := c.Snapshot(); v.PendingSave != "" || v.Active != newVersion || v.Selected != newVersion ||
+		!slices.Equal(v.History, []string{oldVersion}) || s.selected.Version != newVersion || len(r.log) != 0 {
+		t.Fatalf("retry changed the running process or lost history: %+v, saved=%+v, commands=%q", v, s.selected, r.log)
+	}
+}
+
+func TestRestartAfterFirstVersionSaveFails(t *testing.T) {
+	r := &fakeRuntime{resolve: newVersion}
+	writeErr := errors.New("fixture write failure")
+	s := &memoryStore{err: writeErr}
+	c := New(r, s, Selection{Channel: "alpha"}, nil)
+	if err := c.Primary(); !errors.Is(err, writeErr) {
+		t.Fatalf("Primary: %v", err)
+	}
+	r.resolve, r.log, s.err = oldVersion, nil, nil
+	if err := c.Restart(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"prepare " + newVersion, "stop", "start " + newVersion}
+	if v := c.Snapshot(); v.Selected != newVersion || v.Active != newVersion || v.PendingSave != "" || !slices.Equal(r.log, want) {
+		t.Fatalf("restart did not use the running version: %+v, commands=%q", v, r.log)
 	}
 }
 

@@ -29,6 +29,7 @@ const managerChannels = new Map([
 const actions = {
   primary: { label: '打开 DSH Web', progress: '正在打开 DSH Web…' },
   restart: { label: '重启 DSH Web', progress: '正在重启 DSH Web…' },
+  retrySave: { label: '重试保存', progress: '正在保存 DSH 版本…' },
   stop: { label: '停止 DSH Web', progress: '正在停止 DSH Web…' },
   check: { label: '检查更新', progress: '正在检查更新…' },
   apply: { label: '应用更新', progress: '正在应用更新…' },
@@ -96,9 +97,14 @@ function canDispatch(action, target) {
   if (actions[action]?.manager) return canDispatchManager(action, target);
   if (!snapshot || snapshotError || snapshot.Busy || managerBusy()) return false;
   switch (action) {
+    case 'primary':
+      return !snapshot.Running || Boolean(snapshot.Active);
     case 'restart':
+      return snapshot.Running && Boolean(snapshot.Active || snapshot.Selected);
     case 'stop':
       return snapshot.Running;
+    case 'retrySave':
+      return Boolean(target) && target === snapshot.PendingSave;
     case 'apply':
       return Boolean(target) && target === snapshot.Candidate;
     case 'rollback':
@@ -172,7 +178,10 @@ function renderFeedback() {
   const detail = snapshot?.Detail || '';
   const shownDetail = detail === actionError?.message ? '' : detail;
   const spinning = Boolean(operation || busy || (!snapshot && !snapshotError));
-  byId('service-feedback').hidden = !(spinning || activity || shownDetail || errors.length);
+  const pendingSave = snapshot?.PendingSave || '';
+  byId('service-feedback').hidden = !(spinning || activity || shownDetail || errors.length || pendingSave);
+  byId('pending-save').hidden = !pendingSave;
+  setText(byId('pending-save-note'), pendingSave ? '版本 ' + pendingSave + ' 尚未保存' : '');
   byId('spinner').hidden = !spinning;
   setText(byId('activity'), activity);
   setText(byId('detail'), shownDetail);
@@ -229,6 +238,7 @@ function fallbackFocus(element) {
 
 function actionTarget(action, fallback = '') {
   if (action === 'managerDownload' || action === 'managerRestart') return managerStatus?.Candidate || '';
+  if (action === 'retrySave') return snapshot?.PendingSave || '';
   return action === 'apply' ? snapshot?.Candidate || '' : fallback;
 }
 
@@ -243,8 +253,8 @@ function render() {
     state = 'waiting';
     label = '正在读取状态…';
   } else if (snapshot.Running) {
-    state = 'running';
-    label = '运行中';
+    state = snapshot.Active ? 'running' : 'error';
+    label = snapshot.Active ? '运行中' : '未就绪';
   } else if (snapshot.Selected) {
     label = '已停止';
   }
@@ -293,6 +303,7 @@ function scheduleRefresh(delay) {
 async function readSnapshot() {
   const value = await Call.ByName(`${bridge}.Snapshot`);
   if (typeof value?.Active !== 'string' || typeof value.Running !== 'boolean' || typeof value.Busy !== 'boolean' ||
+      typeof value.PendingSave !== 'string' ||
       !Number.isInteger(value.HistoryLimit) || !Number.isInteger(value.MaxHistoryLimit) ||
       value.HistoryLimit < 1 || value.HistoryLimit > value.MaxHistoryLimit) {
     throw new Error('管理器返回的状态无效。');

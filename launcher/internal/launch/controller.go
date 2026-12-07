@@ -15,14 +15,15 @@ import (
 // Controller serializes user actions but never holds mu across I/O. The tray
 // can continue displaying the running version while npm prepares the target.
 type Controller struct {
-	mu                                  sync.Mutex
-	rt                                  Runtime
-	store                               Store
-	log                                 *diagnostics.Log
-	selected                            Selection
-	proc                                Process
-	active, candidate, activity, detail string
-	busy                                bool
+	mu                                       sync.Mutex
+	rt                                       Runtime
+	store                                    Store
+	log                                      *diagnostics.Log
+	selected                                 Selection
+	proc                                     Process
+	active                                   Package
+	candidate, pendingSave, activity, detail string
+	busy                                     bool
 }
 
 func New(rt Runtime, store Store, selected Selection, log *diagnostics.Log) *Controller {
@@ -35,12 +36,12 @@ func (c *Controller) Snapshot() Snapshot {
 	running := c.proc != nil && c.proc.Alive()
 	active, detail := "", c.detail
 	if running {
-		active = c.active
+		active = c.active.Version
 	} else if c.proc != nil && detail == "" && !c.busy {
 		detail = "DSH Web 已退出，可重新启动"
 	}
 	return Snapshot{Selected: c.selected.Version, Active: active, Candidate: c.candidate, Channel: c.selected.Channel,
-		Activity: c.activity, Detail: detail, Address: Address, History: slices.Clone(c.selected.rollbackHistory()),
+		Activity: c.activity, Detail: detail, Address: Address, PendingSave: c.pendingSave, History: slices.Clone(c.selected.rollbackHistory()),
 		HistoryLimit: c.selected.historyLimit(), MaxHistoryLimit: MaxHistoryLimit, Running: running, Busy: c.busy}
 }
 
@@ -67,15 +68,24 @@ func (c *Controller) Primary() error {
 
 func (c *Controller) Restart() error {
 	return c.action("正在准备重启…", func(ctx context.Context) error {
-		if c.selected.Version == "" {
-			return ErrNoSelection
-		}
 		// If persisting a previous switch failed, do not silently change versions.
 		version := c.selected.Version
-		if c.proc != nil && c.proc.Alive() {
-			version = c.active
+		if c.proc != nil && c.proc.Alive() && c.active.Version != "" {
+			version = c.active.Version
+		}
+		if version == "" {
+			return ErrNoSelection
 		}
 		return c.switchVersion(ctx, version)
+	})
+}
+
+func (c *Controller) RetrySave(version string) error {
+	return c.action("正在保存 DSH 版本…", func(context.Context) error {
+		if version == "" || c.pendingSave != version {
+			return errors.New("待保存的版本已变化，请确认最新状态后重试")
+		}
+		return c.saveVersion(version)
 	})
 }
 
@@ -204,7 +214,7 @@ func (c *Controller) stop(ctx context.Context) error {
 		}
 	}
 	c.mu.Lock()
-	c.proc, c.active = nil, ""
+	c.proc, c.active = nil, Package{}
 	c.mu.Unlock()
 	return nil
 }
@@ -218,35 +228,60 @@ func (c *Controller) switchVersion(ctx context.Context, target string) error {
 	if pkg.Version != target {
 		return errors.New("已准备的版本与目标版本不符，未停止当前服务")
 	}
+	var previous Package
+	if c.proc != nil && c.proc.Alive() {
+		previous = c.active
+	}
 	c.progress("正在等待当前 DSH Web 停止…")
 	if err := c.stop(ctx); err != nil {
 		return err
 	}
 	c.progress("正在启动 DSH " + target + "…")
+	if err := c.start(ctx, pkg); err != nil {
+		if previous.Version == "" || (c.proc != nil && c.proc.Alive()) {
+			return fmt.Errorf("启动 %s 失败：%w", target, err)
+		}
+		c.progress("正在恢复 DSH " + previous.Version + "…")
+		if recoveryErr := c.start(context.WithoutCancel(ctx), previous); recoveryErr != nil {
+			return fmt.Errorf("启动 %s 失败（%w）。恢复 %s 也失败（%w）", target, err, previous.Version, recoveryErr)
+		}
+		return fmt.Errorf("启动 %s 失败，已恢复运行版本 %s：%w", target, previous.Version, err)
+	}
+	return c.saveVersion(pkg.Version)
+}
+
+func (c *Controller) start(ctx context.Context, pkg Package) error {
 	startCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
 	p, err := c.rt.Start(startCtx, pkg)
-	if err != nil {
-		if c.selected.Version != "" {
-			return fmt.Errorf("启动 %s 失败，仍保留已选版本 %s：%w", target, c.selected.Version, err)
+	c.mu.Lock()
+	c.proc = p
+	if err == nil {
+		c.active = pkg
+	}
+	c.mu.Unlock()
+	if err == nil {
+		c.log.Append("INFO", "DSH Web 已就绪，运行版本 "+pkg.Version)
+	}
+	return err
+}
+
+func (c *Controller) saveVersion(version string) error {
+	selected := c.selected
+	if version != selected.Version {
+		selected = withVersion(selected, version)
+		if err := c.store.Save(selected); err != nil {
+			c.mu.Lock()
+			c.pendingSave = version
+			c.mu.Unlock()
+			return fmt.Errorf("未能保存 DSH 版本 %s：%w", version, err)
 		}
-		return fmt.Errorf("启动 %s 失败：%w", target, err)
 	}
 	c.mu.Lock()
-	c.proc, c.active = p, target
-	c.mu.Unlock()
-	c.log.Append("INFO", "DSH Web 已就绪，运行版本 "+target)
-	if target != c.selected.Version {
-		selection := withVersion(c.selected, target)
-		if err := c.store.Save(selection); err != nil {
-			return fmt.Errorf("%s 已运行，但下次启动仍将使用原记录：%w", target, err)
-		}
-		c.mu.Lock()
-		c.selected = selection
-		if c.candidate == target {
-			c.candidate = ""
-		}
-		c.mu.Unlock()
+	c.selected, c.pendingSave = selected, ""
+	if c.candidate == version {
+		c.candidate = ""
 	}
+	c.mu.Unlock()
 	return nil
 }

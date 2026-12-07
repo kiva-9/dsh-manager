@@ -34,7 +34,7 @@
           </dd>
         </div>
         <div>
-          <dt>已安装版本</dt>
+          <dt>已保存版本</dt>
           <dd><code id="selected">—</code></dd>
         </div>
         <div>
@@ -65,6 +65,10 @@
       <div class="feedback-status" role="status">
         <span class="spinner" id="spinner" aria-hidden="true" hidden></span>
         <div><p id="activity"></p><p id="detail"></p></div>
+      </div>
+      <div class="pending-save" id="pending-save" hidden>
+        <p id="pending-save-note" role="status"></p>
+        <button data-action="retrySave" type="button" disabled>重试保存</button>
       </div>
     </div>
   </main>

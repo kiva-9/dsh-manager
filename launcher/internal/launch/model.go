@@ -44,6 +44,7 @@ func (s Selection) rollbackHistory() []string {
 
 type Snapshot struct {
 	Selected, Active, Candidate, Channel, Activity, Detail, Address string
+	PendingSave                                                     string
 	History                                                         []string
 	HistoryLimit, MaxHistoryLimit                                   int
 	Running, Busy                                                   bool
@@ -64,6 +65,7 @@ type Process interface {
 type Runtime interface {
 	Resolve(ctx context.Context, channel string) (string, error)
 	Prepare(ctx context.Context, version string) (Package, error)
+	// A process returned with an error is still owned but never became ready.
 	Start(ctx context.Context, pkg Package) (Process, error)
 }
 

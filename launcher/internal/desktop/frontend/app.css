@@ -427,6 +427,15 @@ button:disabled, select:disabled { opacity: .55; }
 }
 .service-feedback:has(.feedback-error:not(:empty)) { background: var(--error-bg); }
 
+.pending-save {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin-top: 6px;
+  color: var(--error);
+}
+
 .spinner {
   flex: 0 0 12px;
   height: 12px;

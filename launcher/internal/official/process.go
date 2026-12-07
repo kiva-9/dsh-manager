@@ -24,37 +24,44 @@ const listenPort = "43827"
 // A private pipe translates Stop and parent exit to the official CLI's SIGINT
 // handler. In particular, Process.Signal(os.Interrupt) isn't implemented on
 // Windows and TerminateProcess would skip DSH's task and data shutdown.
-// The preload is launcher-owned; no files or options are added to DSH Home.
+// DSH plugins can copy process.execArgv when launching other CLI commands.
+// Consume the opt-in before the Web entry runs so those children ignore it.
+const stopBridgeEnv = "DSH_MANAGER_STOP_ON_STDIN"
 const stopBridge = `
-const input = process.stdin;
-let data = '', stopped = false;
-function stop() {
-  if (stopped) return;
-  stopped = true;
-  input.pause();
-  if (process.listenerCount('SIGINT')) process.emit('SIGINT');
-  else process.exit(130);
+const key = '` + stopBridgeEnv + `';
+if (process.env[key] === '1') {
+  delete process.env[key];
+  const input = process.stdin;
+  let data = '', stopped = false;
+  function stop() {
+    if (stopped) return;
+    stopped = true;
+    input.pause();
+    if (process.listenerCount('SIGINT')) process.emit('SIGINT');
+    else process.exit(130);
+  }
+  input.setEncoding('utf8');
+  input.on('data', text => {
+    data += text;
+    if (data === 'stop\n') stop();
+    else if (!'stop\n'.startsWith(data)) stop();
+  });
+  input.on('end', stop);
+  input.on('error', stop);
+  input.unref?.();
 }
-input.setEncoding('utf8');
-input.on('data', text => {
-  data += text;
-  if (data === 'stop\n') stop();
-  else if (!'stop\n'.startsWith(data)) stop();
-});
-input.on('end', stop);
-input.on('error', stop);
-input.unref?.();
 `
+
+var stopBridgeImport = "--import=data:text/javascript;base64," + base64.StdEncoding.EncodeToString([]byte(stopBridge))
 
 func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process, error) {
 	if err := assertPortFree(); err != nil {
 		return nil, err
 	}
-	bridge := "--import=data:text/javascript;base64," + base64.StdEncoding.EncodeToString([]byte(stopBridge))
 	// Do not use CommandContext: the deadline belongs to startup verification,
 	// not the lifetime of the service that was successfully started.
-	cmd := exec.Command(pkg.Node, bridge, pkg.Entry, "web", "--host", listenHost, "--port", listenPort, "--no-open")
-	cmd.Dir, cmd.Env = r.Workspace, toolEnv(pkg.Node)
+	cmd := exec.Command(pkg.Node, stopBridgeImport, pkg.Entry, "web", "--host", listenHost, "--port", listenPort, "--no-open")
+	cmd.Dir, cmd.Env = r.Workspace, append(toolEnv(pkg.Node), stopBridgeEnv+"=1")
 	cmd.WaitDelay = time.Second
 	hideWindow(cmd)
 	input, err := cmd.StdinPipe()
@@ -88,8 +95,7 @@ func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process,
 		return nil, errors.New("DSH 在就绪前退出；请用官方 CLI 检查 Web Profile 的启动诊断")
 	case u := <-stdout.urls:
 		if err := verifyWeb(ctx, u); err != nil {
-			p.abortStart()
-			return nil, err
+			return p.failStart(err)
 		}
 		if !p.Alive() {
 			return nil, errors.New("DSH 在就绪检查后退出")
@@ -97,8 +103,7 @@ func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process,
 		p.entry = u
 		return p, nil
 	case <-ctx.Done():
-		p.abortStart()
-		return nil, errors.New("DSH 未在固定地址发布就绪入口；请检查官方 Web Profile 的启动诊断和对外 URL 设置")
+		return p.failStart(errors.New("DSH 未在固定地址发布就绪入口；请检查官方 Web Profile 的启动诊断和对外 URL 设置"))
 	}
 }
 
@@ -132,6 +137,9 @@ func (p *webProcess) Open() error {
 	if !p.Alive() {
 		return errors.New("DSH Web 已退出，请重新启动")
 	}
+	if p.entry == nil {
+		return errors.New("DSH Web 尚未就绪，请先停止此进程")
+	}
 	if p.openURL == nil {
 		return errors.New("未配置系统浏览器打开方式")
 	}
@@ -154,18 +162,20 @@ func (p *webProcess) Stop(ctx context.Context) error {
 	}
 }
 
-func (p *webProcess) abortStart() {
+func (p *webProcess) failStart(reason error) (launch.Process, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
 	if p.Stop(ctx) == nil {
-		return
+		return nil, reason
 	}
 	// This Web never passed readiness and was not opened to the user. Kill
 	// only the exact child we created rather than finding another PID by port.
 	_ = p.cmd.Process.Kill()
 	select {
 	case <-p.done:
+		return nil, reason
 	case <-time.After(2 * time.Second):
+		return p, fmt.Errorf("%w。失败的进程尚未确认退出，请先停止 DSH Web", reason)
 	}
 }
 
