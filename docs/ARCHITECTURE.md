@@ -13,6 +13,7 @@
 ## 边界
 
 - **UI 与 DSH 分开。** 两个 Wails 窗口只加载启动器内嵌资源，通过 Go 桥接发送操作。默认浏览器负责官方 WebUI、认证、会话和 Agent 工作。Manager 只在内存中使用官方启动入口，不把令牌写入状态或日志，也不处理官方 Desktop 的 Profile。
+- **macOS 菜单栏。** 使用 `Accessory` 激活策略并在 `Info.plist` 设置 `LSUIElement`，默认不显示 Dock 图标；主窗口使用非激活 `NSPanel` 并设置 `CanJoinAllApplications`，不抢焦点、不参与台前调度（Stage Manager）的窗口布局。启动时仍显示主窗口，关闭后从菜单栏图标重新打开；速览窗口是托盘的临时面板。Windows 保留任务栏图标。
 - **使用官方环境。** Manager 使用系统的 Node/npm，npm 缓存由 npm 管理。执行官方 CLI 时保留用户的 DSH 环境变量；默认工作目录是用户主目录，可通过 `-workspace` 指定。Manager 不创建私有 DSH Home，也不执行 `npm install -g`；它把官方包安装到用户的标准程序目录（macOS/Linux `~/.local/share/dsh`，Windows `%LOCALAPPDATA%\dsh`），并把当前选中的入口发布为 `dsh` 命令（通常是 `~/.local/bin/dsh`），终端与 Manager 始终执行同一份程序。只替换 Manager 自己发布或旧版 Manager 留下的链接；遇到其他程序安装的 `dsh` 会报告冲突，不覆盖。
 - **只控制自己的进程。** 当前实例持有自身启动的 Node 进程句柄和私有控制管道。停止请求进入官方 CLI 的中断处理，不按端口查杀、不接管上次或外部运行的进程。退出超时不会继续启动另一个实例。受管服务固定监听 `127.0.0.1:43827`。
 - **状态独立。** 启动器的用户配置目录为 Windows `%APPDATA%\DSH Manager Launcher`，macOS `~/Library/Application Support/DSH Manager Launcher`。`selection.json` 记录渠道、当前成功版本、可回退版本和保留数量。`manager.lock` 保证单一启动器。Windows 在同一根下隔离 WebView2 用户数据。
