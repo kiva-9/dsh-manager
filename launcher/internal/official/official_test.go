@@ -4,11 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -121,15 +123,14 @@ func TestReadinessAcceptsSplitLineNotOversizedOutput(t *testing.T) {
 	}
 }
 
-func TestSelectEntryIgnoresGlobalShimAndDifferentVersion(t *testing.T) {
+func TestInstalledEntryChecksPackageAndVersion(t *testing.T) {
 	root := t.TempDir()
-	makePackage := func(dir, version string) string {
-		bin := filepath.Join(root, dir, "node_modules", ".bin")
-		p := filepath.Join(filepath.Dir(bin), "@deepseek-ai", "dsh")
+	write := func(dir, version, binName string) string {
+		p := filepath.Join(root, dir, "node_modules", "@deepseek-ai", "dsh")
 		if err := os.MkdirAll(filepath.Join(p, "lib"), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		body, err := json.Marshal(map[string]any{"name": packageName, "version": version, "bin": map[string]string{"dsh": "lib/bin.js"}})
+		body, err := json.Marshal(map[string]any{"name": packageName, "version": version, "bin": map[string]string{"dsh": binName}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -138,15 +139,112 @@ func TestSelectEntryIgnoresGlobalShimAndDifferentVersion(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		return bin
+		return p
 	}
-	old, selected := makePackage("old", "1.0.0"), makePackage("selected", "2.0.0-alpha.1")
-	entry, err := selectEntry(strings.Join([]string{filepath.Join(root, "global"), old, selected}, string(os.PathListSeparator)), "2.0.0-alpha.1")
-	if err != nil || entry != filepath.Join(filepath.Dir(selected), "@deepseek-ai", "dsh", "lib", "bin.js") {
-		t.Fatalf("unexpected entry %q: %v", entry, err)
+	selected := write("selected", "2.0.0-alpha.1", "lib/bin.js")
+	write("other", "1.0.0", "lib/bin.js")
+	write("wrongbin", "2.0.0-alpha.1", "lib/other.js")
+	entry, ok := installedEntry(filepath.Join(root, "selected"), "2.0.0-alpha.1")
+	if !ok || entry != filepath.Join(selected, "lib", "bin.js") {
+		t.Fatalf("unexpected entry %q", entry)
 	}
-	if _, err := selectEntry(old, "2.0.0-alpha.1"); err == nil {
+	if _, ok := installedEntry(filepath.Join(root, "other"), "2.0.0-alpha.1"); ok {
 		t.Fatal("wrong version accepted")
+	}
+	if _, ok := installedEntry(filepath.Join(root, "wrongbin"), "2.0.0-alpha.1"); ok {
+		t.Fatal("wrong bin accepted")
+	}
+	if _, ok := installedEntry(filepath.Join(root, "missing"), "2.0.0-alpha.1"); ok {
+		t.Fatal("missing package accepted")
+	}
+}
+
+func TestOwnedShimRecognizesOnlyManagerLinks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink ownership is covered by .cmd shims on Windows")
+	}
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	state := filepath.Join(root, "state")
+	rt := Runtime{StateDir: state}
+	link := func(name, target string) string {
+		path := filepath.Join(root, name)
+		if err := os.Symlink(target, path); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	own := link("own", filepath.Join(root, "data", "dsh", "versions", "1.0.0", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"))
+	stopgap := link("stopgap", filepath.Join(state, "runtime", "versions", "1.0.0", "node_modules", "@deepseek-ai", "dsh", "lib", "bin.js"))
+	legacy := link("legacy", "/Applications/DSH Manager.app/Contents/Helpers/DSHNodeHelper")
+	other := link("other", "/usr/local/bin/dsh-real")
+	if !rt.ownedShim(own) || !rt.ownedShim(stopgap) || !rt.ownedShim(legacy) {
+		t.Fatal("manager-owned links were not recognized")
+	}
+	if rt.ownedShim(other) {
+		t.Fatal("an unrelated dsh link was claimed")
+	}
+}
+
+func TestMigrateLegacyRuntimeMovesStopgapVersion(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", filepath.Join(root, "data"))
+	state := filepath.Join(root, "state")
+	rt := Runtime{StateDir: state}
+	const version = "2.0.0-alpha.1"
+	legacy := filepath.Join(state, "runtime", "versions", version)
+	pkgRoot := filepath.Join(legacy, "node_modules", "@deepseek-ai", "dsh")
+	if err := os.MkdirAll(filepath.Join(pkgRoot, "lib"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(map[string]any{"name": packageName, "version": version, "bin": map[string]string{"dsh": "lib/bin.js"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string][]byte{"package.json": body, "lib/bin.js": {}} {
+		if err := os.WriteFile(filepath.Join(pkgRoot, filepath.FromSlash(name)), content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target := filepath.Join(root, "data", "dsh", "versions", version)
+	if err := rt.migrateLegacyRuntime(version, target); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := installedEntry(target, version); !ok {
+		t.Fatal("migrated version is not usable")
+	}
+	if _, err := os.Stat(legacy); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("legacy version still exists: %v", err)
+	}
+}
+
+func TestWriteShimReplacesManagerLink(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, ".local", "bin", shimName())
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		if err := os.WriteFile(path, []byte("@echo off\r\nrem "+shimMarker+"\r\nold\r\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Symlink("/old/entry.js", path); err != nil {
+		t.Fatal(err)
+	}
+	entry := "/new runtime/node_modules/@deepseek-ai/dsh/lib/bin.js"
+	if err := writeShim(path, "/usr/local/bin/node", entry); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		data, err := os.ReadFile(path)
+		if err != nil || !strings.Contains(string(data), shimMarker) || !strings.Contains(string(data), entry) {
+			t.Fatalf("unexpected shim: %q (%v)", data, err)
+		}
+		return
+	}
+	target, err := os.Readlink(path)
+	if err != nil || target != entry {
+		t.Fatalf("unexpected shim target %q: %v", target, err)
 	}
 }
 

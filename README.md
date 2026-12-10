@@ -25,7 +25,7 @@ DSH Manager 是官方 DeepSeek Harness Web（`dsh web`）的轻量桌面启动�
 
 「检查更新」读取 `latest`、`alpha` 或 `next` 的官方 npm 版本，不会中断 DSH。应用更新或选择历史版本时，启动器先准备目标程序、校验版本，再停止它自己启动的 Web 进程。新版本确认就绪后才会写入版本选择。「历史版本」默认保留最近一个成功运行过的旧版本，数量可调为 1–10 个。
 
-**回退只换 DSH 程序，不恢复旧数据。** DSH Web 仍使用官方数据路径与 Web Profile，官方 Desktop 按原设计使用自己的 Profile。Manager 不覆盖系统已有的 `dsh` 命令，也不处理官方账户、会话、Agent 或工具权限。
+**回退只换 DSH 程序，不恢复旧数据。** DSH Web 仍使用官方数据路径与 Web Profile，官方 Desktop 按原设计使用自己的 Profile。Manager 把官方包装在用户的标准程序目录（macOS/Linux 为 `~/.local/share/dsh`，Windows 为 `%LOCALAPPDATA%\dsh`），并把当前选中的版本发布为 `dsh` 命令（通常是 `~/.local/bin/dsh`），终端与 Manager 始终执行同一份程序；它只接管自己或旧版 Manager 留下的链接，不覆盖其他程序安装的 `dsh`，也不处理官方账户、会话、Agent 或工具权限。
 
 主窗口另有「启动器更新」，通过 GitHub Releases 检查、下载和安装带签名的 Manager 更新。旧包若未内置更新公钥，需要手动安装一次带公钥的版本；之后不必手动替换每个新版。详见[构建与发版](docs/BUILD-RELEASE.md)。
 

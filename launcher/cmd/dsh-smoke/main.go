@@ -53,7 +53,7 @@ func run() error {
 	if err != nil {
 		return errors.New("official Node/npm must be on PATH for smoke")
 	}
-	for _, name := range []string{"home", "roaming", "local", "tmp", "dsh", "agents/skills/continuity", "manager", "测试 工作区"} {
+	for _, name := range []string{"home", "roaming", "local", "tmp", "dsh", "agents/skills/continuity", "manager", "npm-global/bin", "测试 工作区"} {
 		if err := os.MkdirAll(filepath.Join(root, filepath.FromSlash(name)), 0o700); err != nil {
 			return err
 		}
@@ -233,7 +233,7 @@ func isolatedEnvironment(root, node string) error {
 		bins = append(bins, filepath.Join(win, "System32"), filepath.Join(win, "System32", "WindowsPowerShell", "v1.0"), win)
 	}
 	keep["PATH"] = strings.Join(bins, string(os.PathListSeparator))
-	for key, dir := range map[string]string{"HOME": "home", "USERPROFILE": "home", "APPDATA": "roaming", "LOCALAPPDATA": "local", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp", "DSH_HOME": "dsh", "DSH_AGENTS_HOME": "agents", "npm_config_cache": "npm-cache"} {
+	for key, dir := range map[string]string{"HOME": "home", "USERPROFILE": "home", "APPDATA": "roaming", "LOCALAPPDATA": "local", "TMP": "tmp", "TEMP": "tmp", "TMPDIR": "tmp", "DSH_HOME": "dsh", "DSH_AGENTS_HOME": "agents", "npm_config_cache": "npm-cache", "npm_config_prefix": "npm-global"} {
 		keep[key] = filepath.Join(root, dir)
 	}
 	keep["DSH_TELEMETRY_MODE"], keep["DSH_TELEMETRY_DISABLED"] = "DISABLED", "1"
