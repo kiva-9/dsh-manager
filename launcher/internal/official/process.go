@@ -101,6 +101,15 @@ func (r Runtime) Start(ctx context.Context, pkg launch.Package) (launch.Process,
 			return nil, errors.New("DSH 在就绪检查后退出")
 		}
 		p.entry = u
+		// The web is ready, so make the terminal dsh command resolve to the same
+		// program the manager just started. A publication conflict is reported
+		// but never stops a working web service.
+		if shim, err := r.Publish(pkg.Node, pkg.Entry); err != nil {
+			r.Log.Append("ERROR", "无法同步 dsh 命令："+err.Error())
+		} else {
+			r.Log.Append("INFO", "dsh 命令已指向 DSH "+pkg.Version+"："+shim)
+			r.pruneVersions(pkg.Version)
+		}
 		return p, nil
 	case <-ctx.Done():
 		return p.failStart(errors.New("DSH 未在固定地址发布就绪入口；请检查官方 Web Profile 的启动诊断和对外 URL 设置"))

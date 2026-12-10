@@ -51,7 +51,8 @@ type Snapshot struct {
 }
 
 // Package is an exact package whose official CLI passed the version check.
-// The entry point is obtained via npm, not the first dsh on PATH.
+// The manager installs it under its own runtime directory and publishes this
+// entry as the user's dsh command, so both always run the same files.
 type Package struct {
 	Version, Node, Entry string
 }
