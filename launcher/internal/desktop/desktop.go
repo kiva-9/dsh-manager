@@ -24,6 +24,11 @@ var assets embed.FS
 
 const appName = "DSH Manager"
 
+// NSWindowCollectionBehaviorCanJoinAllApplications (macOS 13+) keeps the
+// window out of Stage Manager's app layout, like a menu-bar utility panel.
+// Wails v3.1 does not expose this AppKit constant yet.
+const macCanJoinAllApplications application.MacWindowCollectionBehavior = 1 << 18
+
 func Run(c *launch.Controller, stateDir string, logs *diagnostics.Logs) error {
 	files, err := fs.Sub(assets, "frontend")
 	if err != nil {
@@ -41,8 +46,10 @@ func Run(c *launch.Controller, stateDir string, logs *diagnostics.Logs) error {
 		Name: appName, Description: "官方 DSH Web 的桌面启动器", Icon: mark(false),
 		Services: []application.Service{application.NewService(bridge)},
 		Assets:   application.AssetOptions{Handler: application.BundledAssetFileServer(files)},
-		Mac:      application.MacOptions{ActivationPolicy: application.ActivationPolicyRegular},
-		Windows:  application.WindowsOptions{DisableQuitOnLastWindowClosed: true, WebviewUserDataPath: webview},
+		// macOS runs as a menu-bar app: no Dock icon. The main window is still
+		// shown and focused on launch by the handler below.
+		Mac:     application.MacOptions{ActivationPolicy: application.ActivationPolicyAccessory},
+		Windows: application.WindowsOptions{DisableQuitOnLastWindowClosed: true, WebviewUserDataPath: webview},
 		ShouldQuit: func() bool {
 			if allowQuit.Load() {
 				return true
@@ -74,6 +81,14 @@ func Run(c *launch.Controller, stateDir string, logs *diagnostics.Logs) error {
 	main := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: "manager", Title: appName, URL: "/index.html", Width: 860, Height: 724,
 		MinWidth: 650, MinHeight: 500, InitialPosition: application.WindowCentered, DefaultContextMenuDisabled: true,
+		Mac: application.MacWindow{
+			WindowClass: application.MacWindowClassPanel,
+			PanelPreferences: application.MacPanelPreferences{
+				UtilityWindow: true,
+				NonActivating: true,
+			},
+			CollectionBehavior: macCanJoinAllApplications,
+		},
 	})
 	popover := app.Window.NewWithOptions(application.WebviewWindowOptions{
 		Name: "summary", Title: "DSH 速览", URL: "/tray.html", Width: 368, Height: 376,
@@ -143,6 +158,11 @@ func Run(c *launch.Controller, stateDir string, logs *diagnostics.Logs) error {
 	tray.OnRightClick(tray.OpenMenu)
 	if runtime.GOOS == "darwin" {
 		app.Event.OnApplicationEvent(events.Mac.ApplicationShouldHandleReopen, func(*application.ApplicationEvent) { bridge.showMain() })
+		// Accessory apps are not activated by Wails at launch; bring the main
+		// window forward explicitly so the first run behaves like a normal app.
+		app.Event.OnApplicationEvent(events.Mac.ApplicationDidFinishLaunching, func(*application.ApplicationEvent) {
+			bridge.showMain()
+		})
 	}
 	return app.Run()
 }

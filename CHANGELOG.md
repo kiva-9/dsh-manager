@@ -1,5 +1,9 @@
 # 更新记录
 
+## v3.1.3
+
+- macOS 默认隐藏 Dock 图标，作为菜单栏应用运行；主窗口改为非激活 `NSPanel` 并设置 `CanJoinAllApplications`，不抢焦点、不占用台前调度（Stage Manager）空间。关闭主窗口后从菜单栏图标重新打开。
+
 ## v3.1.2
 
 - 启动器管理的 DSH 程序改为安装在用户的标准程序目录（macOS/Linux `~/.local/share/dsh`，Windows `%LOCALAPPDATA%\dsh`），并把当前版本发布为 `dsh` 命令（通常是 `~/.local/bin/dsh`）；终端和 Manager 始终执行同一份程序、同一个版本，命令不再依赖 Manager 的私有目录。
