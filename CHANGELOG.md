@@ -2,7 +2,7 @@
 
 ## v3.1.2
 
-- 启动器管理的 DSH 程序改为安装在自己的 `runtime/versions` 目录，并把当前版本发布为 `dsh` 命令；终端和 Manager 始终执行同一份程序、同一个版本。
+- 启动器管理的 DSH 程序改为安装在用户的标准程序目录（macOS/Linux `~/.local/share/dsh`，Windows `%LOCALAPPDATA%\dsh`），并把当前版本发布为 `dsh` 命令（通常是 `~/.local/bin/dsh`）；终端和 Manager 始终执行同一份程序、同一个版本，命令不再依赖 Manager 的私有目录。
 - 只接管启动器自己或旧版 Manager 留下的 `dsh` 链接；遇到其他程序安装的 `dsh` 会报告冲突，不覆盖。
 - 切换成功后同步更新 `dsh` 链接；保留当前版本和最近一个旧版本，其余程序目录自动清理。
 

@@ -24,9 +24,10 @@ const packageName = "@deepseek-ai/dsh"
 const shimMarker = "DSH Manager dsh shim"
 
 // Runtime owns the one DSH program that this machine runs. Versions are
-// installed under StateDir/runtime/versions, and the selected entry is
-// published as the user's dsh command so the terminal and the manager always
-// execute the same files.
+// installed under the user's standard data directory (XDG_DATA_HOME/dsh or
+// ~/.local/share/dsh), and the selected entry is published as the user's dsh
+// command so the terminal and the manager always execute the same files.
+// The program does not live under the launcher's own state directory.
 type Runtime struct {
 	StateDir, Workspace string
 	OpenURL             func(string) error
@@ -66,9 +67,20 @@ func (r Runtime) Prepare(ctx context.Context, version string) (launch.Package, e
 	if err != nil {
 		return launch.Package{}, err
 	}
-	root := filepath.Join(r.StateDir, "runtime")
+	root, err := programRoot()
+	if err != nil {
+		return launch.Package{}, err
+	}
 	versions := filepath.Join(root, "versions")
 	target := filepath.Join(versions, version)
+	if _, err := os.Stat(target); errors.Is(err, os.ErrNotExist) {
+		// The first 3.1.x build kept programs under the launcher state. Move
+		// that one version to the standard location instead of downloading it
+		// again; no web process is running during a launcher update.
+		if err := r.migrateLegacyRuntime(version, target); err != nil && r.Log != nil {
+			r.Log.Append("INFO", "未能迁移旧的 DSH 程序目录："+err.Error())
+		}
+	}
 	if _, err := os.Stat(target); err == nil {
 		entry, ok := installedEntry(target, version)
 		if !ok {
@@ -110,6 +122,46 @@ func (r Runtime) Prepare(ctx context.Context, version string) (launch.Package, e
 		return launch.Package{}, err
 	}
 	return launch.Package{Version: version, Node: node, Entry: entry}, nil
+}
+
+// programRoot is the user's standard data directory for the dsh program. It is
+// deliberately outside the launcher's state so the command survives a manager
+// uninstall or reset.
+func programRoot() (string, error) {
+	if runtime.GOOS == "windows" {
+		if dir := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); dir != "" && filepath.IsAbs(dir) {
+			return filepath.Join(dir, "dsh"), nil
+		}
+		dir, err := os.UserConfigDir()
+		if err != nil {
+			return "", errors.New("无法确定当前用户的程序目录")
+		}
+		return filepath.Join(dir, "dsh"), nil
+	}
+	if dir := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); dir != "" && filepath.IsAbs(dir) {
+		return filepath.Join(dir, "dsh"), nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", errors.New("无法确定当前用户的主目录")
+	}
+	return filepath.Join(home, ".local", "share", "dsh"), nil
+}
+
+func (r Runtime) migrateLegacyRuntime(version, target string) error {
+	legacy := filepath.Join(r.StateDir, "runtime", "versions", version)
+	if _, ok := installedEntry(legacy, version); !ok {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+		return err
+	}
+	if err := os.Rename(legacy, target); err != nil {
+		return err
+	}
+	_ = os.Remove(filepath.Join(r.StateDir, "runtime", "versions"))
+	_ = os.Remove(filepath.Join(r.StateDir, "runtime"))
+	return nil
 }
 
 func install(ctx context.Context, node, npm, directory, version string) error {
@@ -194,7 +246,7 @@ func (r Runtime) shimPath() (string, error) {
 	}
 	local := filepath.Join(home, ".local", "bin", shimName())
 	if _, err := os.Lstat(local); err == nil {
-		if ownedShim(local, r.StateDir) {
+		if r.ownedShim(local) {
 			return local, nil
 		}
 		return "", fmt.Errorf("已存在其他程序安装的 dsh 命令（%s），Manager 不会覆盖它；请先移除或改名后再切换版本", local)
@@ -204,7 +256,7 @@ func (r Runtime) shimPath() (string, error) {
 	if global, err := r.npmGlobalBin(); err == nil {
 		candidate := filepath.Join(global, shimName())
 		if _, err := os.Lstat(candidate); err == nil {
-			if ownedShim(candidate, r.StateDir) {
+			if r.ownedShim(candidate) {
 				return candidate, nil
 			}
 			return "", fmt.Errorf("已存在其他程序安装的 dsh 命令（%s），Manager 不会覆盖它", candidate)
@@ -251,7 +303,7 @@ func shimName() string {
 	return "dsh"
 }
 
-func ownedShim(path, stateDir string) bool {
+func (r Runtime) ownedShim(path string) bool {
 	info, err := os.Lstat(path)
 	if err != nil {
 		return false
@@ -265,9 +317,16 @@ func ownedShim(path, stateDir string) bool {
 			target = filepath.Join(filepath.Dir(path), target)
 		}
 		target = filepath.Clean(target)
-		runtimeDir := filepath.Join(stateDir, "runtime")
-		if target == runtimeDir || strings.HasPrefix(target, runtimeDir+string(os.PathSeparator)) {
-			return true
+		roots := make([]string, 0, 2)
+		if root, err := programRoot(); err == nil {
+			roots = append(roots, root)
+		}
+		// Recognize the stopgap layout this launcher used before 3.1.2.
+		roots = append(roots, filepath.Join(r.StateDir, "runtime"))
+		for _, root := range roots {
+			if target == root || strings.HasPrefix(target, root+string(os.PathSeparator)) {
+				return true
+			}
 		}
 		return strings.HasSuffix(target, "DSHNodeHelper") &&
 			(strings.Contains(target, "com.dshmanager.app") || strings.Contains(target, "DSHManager") || strings.Contains(target, "DSH Manager"))
@@ -327,7 +386,11 @@ func writableDir(dir string) bool {
 // version. The latter lets a terminal dsh that started just before a switch
 // finish cleanly and keeps instant rollback available.
 func (r Runtime) pruneVersions(current string) {
-	versions := filepath.Join(r.StateDir, "runtime", "versions")
+	root, err := programRoot()
+	if err != nil {
+		return
+	}
+	versions := filepath.Join(root, "versions")
 	entries, err := os.ReadDir(versions)
 	if err != nil {
 		return
